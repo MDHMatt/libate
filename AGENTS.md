@@ -34,7 +34,7 @@ users.
   the SSO gate (the homelab's Caddy config). It never sees an Amazon password (you log in on Amazon's own
   page); it only relays the post-login URL. `LOGIN_WEB_BIND` (default `0.0.0.0`) and `LOGIN_WEB_PORT`
   (default `8099`) override the bind address and port; the request body is capped at 64 KiB, the session
-  map is thread-locked, and login success is judged by LibationCli's exit status. `POST /scan` and `POST /liberate` (CSRF-token-guarded, one background job at a time, 303 back to `/`) run `LibationCli scan` / `liberate` from the page's **Library actions** panel; they do not coordinate with `sync-loop.sh`.
+  map is thread-locked, and login success is judged by LibationCli's exit status. `POST /scan` and `POST /liberate` (CSRF-token-guarded, one background job at a time, 303 back to `/`) run `LibationCli scan` / `liberate` from the page's **Library actions** panel; they share an `flock` file (`/config/.libation-job.lock`, `LIBATION_JOB_LOCK`) with `sync-loop.sh`, which blocks on it each cycle; the web side fails fast with a 409.
 
 ## The two version numbers — do not conflate them
 

@@ -12,6 +12,7 @@
 set -u
 
 INTERVAL="${SYNC_INTERVAL:-6h}"
+JOB_LOCK="${LIBATION_JOB_LOCK:-${LIBATION_CONFIG_DIR:-/config}/.libation-job.lock}"
 
 echo "[libation-sync] starting; interval=${INTERVAL}; accounts configured: $(LibationCli export --help >/dev/null 2>&1 && echo cli-ok)"
 
@@ -26,11 +27,20 @@ while :; do
     fi
   done
 
+  # Serialise with the web helper's manual scan/liberate (same flock file) so two
+  # LibationCli runs never write the SQLite DB together. Blocks until it is free.
+  if command -v flock >/dev/null 2>&1 && exec 9>"${JOB_LOCK}"; then
+    echo "[libation-sync] waiting for job lock"
+    flock 9
+  fi
+
   echo "[libation-sync] $(date -Is) scan starting (all accounts)"
   LibationCli scan || echo "[libation-sync] WARN: scan failed (rc=$?)"
 
   echo "[libation-sync] $(date -Is) liberate starting"
   LibationCli liberate || echo "[libation-sync] WARN: liberate failed (rc=$?)"
+
+  exec 9>&-  # release the job lock before the hook
 
   if [ -x /hooks/post-sync.sh ]; then
     echo "[libation-sync] $(date -Is) running post-sync hook"

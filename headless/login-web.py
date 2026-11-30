@@ -22,6 +22,7 @@ the post-login URL.
 from __future__ import annotations
 
 import errno
+import fcntl
 import html
 import json
 import os
@@ -67,7 +68,12 @@ _job_lock = threading.Lock()
 job_state: dict = {"running": None, "last": None}
 
 
-def _run_job(name: str) -> None:
+# Shared with headless/sync-loop.sh (flock on the same file) so a manual job and the
+# scheduled cycle can never touch Libation's SQLite database at the same time.
+LOCK_PATH = os.environ.get("LIBATION_JOB_LOCK", str(Path(LIBATION_FILES) / ".libation-job.lock"))
+
+
+def _run_job(name: str, lock_fd: int) -> None:
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
         res = subprocess.run(
@@ -77,20 +83,30 @@ def _run_job(name: str) -> None:
         ok, tail = res.returncode == 0, ((res.stdout or "") + (res.stderr or ""))[-1500:]
     except Exception as exc:  # noqa: BLE001 - surface anything to the page
         ok, tail = False, f"Could not run: {exc}"
+    os.close(lock_fd)  # releases the flock
     with _job_lock:
         job_state["running"] = None
         job_state["last"] = {"name": name, "ok": ok, "started": started,
                              "finished": time.strftime("%Y-%m-%d %H:%M:%S"), "tail": tail}
 
 
-def start_job(name: str) -> bool:
-    """Start `name` in the background; False if any job (or a sign-in) is active."""
+def start_job(name: str) -> str | None:
+    """Start `name` in the background. Returns None on success, else why it did not start."""
     with _job_lock:
         if job_state["running"]:
-            return False
+            return "Another job is already running."
+        try:
+            lock_fd = os.open(LOCK_PATH, os.O_WRONLY | os.O_CREAT, 0o600)
+        except OSError as exc:
+            return f"Cannot open the job lock ({exc.strerror}); nothing was started."
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(lock_fd)
+            return "The scheduled sync is mid-cycle; try again when it finishes."
         job_state["running"] = {"name": name, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
-    threading.Thread(target=_run_job, args=(name,), daemon=True).start()
-    return True
+    threading.Thread(target=_run_job, args=(name, lock_fd), daemon=True).start()
+    return None
 
 
 def actions_panel() -> str:
@@ -115,8 +131,8 @@ def actions_panel() -> str:
         out.append(f'<p class={cls} role="status"><strong>{html.escape(JOBS[last["name"]][1])}</strong> '
                    f'{verdict} at {html.escape(last["finished"])}.</p>'
                    f'<details><summary>Output</summary><pre>{html.escape(last["tail"])}</pre></details>')
-    out.append('<p class=muted>The scheduled sync loop runs independently; avoid starting a '
-               'download while it is mid-cycle.</p></div>')
+    out.append('<p class=muted>These share a lock with the scheduled sync, so they cannot '
+               'overlap it.</p></div>')
     return "".join(out)
 
 
@@ -570,9 +586,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with _lock:
                 signing_in = bool(pending)
-            if signing_in or not start_job(name):
-                self._page('<p class=err role=alert>Another sign-in or job is already running.</p>'
-                           + STEP1, 409)
+            problem = ("A sign-in is in progress; finish it first." if signing_in
+                       else start_job(name))
+            if problem:
+                self._page(f'<p class=err role=alert>{html.escape(problem)}</p>' + STEP1, 409)
                 return
             self.send_response(303)  # Post/Redirect/Get: a reload must not re-run the job
             self.send_header("Location", "/")
