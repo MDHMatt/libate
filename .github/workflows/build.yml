@@ -18,6 +18,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # packages: write is for the private GHCR copy of the headless image (below). It is
+    # only exercised on push to main; PR builds never log in or push.
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       - name: Checkout code
@@ -43,6 +48,17 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PASSWORD }}
+
+      # Private GHCR copy of the HEADLESS image: what the homelab's Arcane pulls (it holds a
+      # ghcr.io read:packages credential), so the deploy host no longer builds from git.
+      # The Docker Hub tags stay public for everyone else. GITHUB_TOKEN is enough to push.
+      - name: Login to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract metadata
         id: meta
@@ -99,6 +115,9 @@ jobs:
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/${{ github.event.repository.name }}:headless
             ${{ secrets.DOCKERHUB_USERNAME }}/${{ github.event.repository.name }}:headless-${{ env.LIBATION_VERSION }}
+            ghcr.io/mdhmatt/libate:headless
+            ghcr.io/mdhmatt/libate:headless-${{ env.LIBATION_VERSION }}
+            ghcr.io/mdhmatt/libate:headless-sha-${{ github.sha }}
           build-args: |
             LIBATION_VERSION=${{ env.LIBATION_VERSION }}
           cache-from: type=gha,scope=headless

@@ -63,7 +63,8 @@ line in **`Dockerfile`** (near the top, before `FROM`).
 ## CI / automation (`.github/workflows/`)
 
 - **`build.yml`** — builds + pushes both images on push to `main` / manual dispatch, and builds (no push) on
-  PRs. Derives `LIBATION_VERSION` from the Dockerfile. GUI is multi-arch; headless is amd64-only (arm64 QEMU
+  PRs. The headless image is ALSO pushed to private `ghcr.io/mdhmatt/libate` (GITHUB_TOKEN,
+  `packages: write`) - that copy is what the homelab Arcane pulls; keep that package private. Derives `LIBATION_VERSION` from the Dockerfile. GUI is multi-arch; headless is amd64-only (arm64 QEMU
   apt-install ground for 15 min and got the job cancelled, 2026-08-06).
 - **`checks.yml`** — the static-analysis gate on every push + PR: actionlint, ShellCheck, ruff + `py_compile`,
   hadolint (reads `.hadolint.yaml`), `docker compose config`, JSON validation. Tool versions are pinned;
