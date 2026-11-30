@@ -59,6 +59,67 @@ _start_lock = threading.Lock()
 REAUTH_CSRF = secrets.token_urlsafe(32)
 
 
+# --- Background jobs: scan (refresh accounts) / liberate (download pending) -------
+# One job at a time, run in a thread so the POST returns immediately (a liberate can
+# take hours). State is in-memory only; the page shows the latest result.
+JOBS = {"scan": ("scan", "Refresh accounts"), "liberate": ("liberate", "Download pending books")}
+_job_lock = threading.Lock()
+job_state: dict = {"running": None, "last": None}
+
+
+def _run_job(name: str) -> None:
+    started = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        res = subprocess.run(
+            [LIBATION_CLI, JOBS[name][0], "--libationFiles", LIBATION_FILES],
+            capture_output=True, text=True, timeout=6 * 3600,
+        )
+        ok, tail = res.returncode == 0, ((res.stdout or "") + (res.stderr or ""))[-1500:]
+    except Exception as exc:  # noqa: BLE001 - surface anything to the page
+        ok, tail = False, f"Could not run: {exc}"
+    with _job_lock:
+        job_state["running"] = None
+        job_state["last"] = {"name": name, "ok": ok, "started": started,
+                             "finished": time.strftime("%Y-%m-%d %H:%M:%S"), "tail": tail}
+
+
+def start_job(name: str) -> bool:
+    """Start `name` in the background; False if any job (or a sign-in) is active."""
+    with _job_lock:
+        if job_state["running"]:
+            return False
+        job_state["running"] = {"name": name, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+    threading.Thread(target=_run_job, args=(name,), daemon=True).start()
+    return True
+
+
+def actions_panel() -> str:
+    with _job_lock:
+        running, last = job_state["running"], job_state["last"]
+    disabled = " disabled" if running else ""
+    out = ['<div class=step><h2 style="font-size:1.1rem">Library actions</h2>',
+           '<p>Refresh accounts checks Audible for new purchases. Download pending books '
+           'fetches everything not yet downloaded and can take a long time.</p>']
+    for name, (_, label) in JOBS.items():
+        out.append(
+            f'<form method="post" action="/{name}" class=inline>'
+            f'<input type="hidden" name="csrf" value="{REAUTH_CSRF}">'
+            f'<button type="submit"{disabled}>{html.escape(label)}</button></form>')
+    if running:
+        out.append(f'<p role="status"><strong>{html.escape(JOBS[running["name"]][1])}</strong> '
+                   f'running since {html.escape(running["started"])}. '
+                   '<a href="/">Refresh status</a></p>')
+    elif last:
+        cls = "ok" if last["ok"] else "err"
+        verdict = "finished" if last["ok"] else "failed"
+        out.append(f'<p class={cls} role="status"><strong>{html.escape(JOBS[last["name"]][1])}</strong> '
+                   f'{verdict} at {html.escape(last["finished"])}.</p>'
+                   f'<details><summary>Output</summary><pre>{html.escape(last["tail"])}</pre></details>')
+    out.append('<p class=muted>The scheduled sync loop runs independently; avoid starting a '
+               'download while it is mid-cycle.</p></div>')
+    return "".join(out)
+
+
 def sign_out(email: str, locale: str) -> str:
     path = Path(LIBATION_FILES) / "AccountsSettings.json"
     original = path.read_bytes()
@@ -373,7 +434,7 @@ PAGE = """<!doctype html>
 <meta name="robots" content="noindex,nofollow">
 <title>Libation - Audible account sign-in</title>
 <style>
- body{{font-family:system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem;line-height:1.5}}
+ body{{font-family:system-ui,sans-serif;max-width:50rem;margin:2rem auto;padding:0 1rem;line-height:1.5}}
  h1{{font-size:1.4rem}} label{{display:block;margin:.75rem 0 .25rem;font-weight:600}}
  /* Border contrast: #767676 clears 3:1 on white / #8b8f96 clears 3:1 on the dark
     input background (WCAG 1.4.11 Non-text Contrast). */
@@ -386,7 +447,8 @@ PAGE = """<!doctype html>
  th,td{{text-align:left;padding:.45rem .6rem;border-bottom:1px solid #e0e0e0}}
  th{{font-weight:600;background:#f4f4f4}}
  td.yes{{color:#137333;font-weight:600}} td.no{{color:#b3261e;font-weight:600}}
- .wrap{{overflow-x:auto}}
+ .wrap{{overflow-x:auto}} form.inline{{display:inline-block;margin-right:.75rem}}
+ button:disabled{{opacity:.6;cursor:not-allowed}}
  .step{{border:1px solid #ddd;border-radius:8px;padding:1rem;margin:1rem 0}}
  a{{color:#1a56db}}
  .ok{{color:#137333}} .err{{color:#b3261e}}
@@ -408,6 +470,7 @@ PAGE = """<!doctype html>
 <main>
 <h1>Libation - manage Audible sign-ins</h1>
 {body}
+{actions}
 <div class=step>
 <h2 style="font-size:1.1rem">Configured accounts</h2>
 <p>Re-authenticate signs the selected account out of Libation, then starts a fresh Amazon
@@ -466,7 +529,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _page(self, body: str, code: int = 200) -> None:
-        self._send(PAGE.format(body=body, accounts=accounts_table()), code)
+        self._send(PAGE.format(body=body, accounts=accounts_table(), actions=actions_panel()), code)
 
     def _content_length(self) -> int:
         """Declared body length, or -1 if it is malformed or over MAX_BODY."""
@@ -500,7 +563,22 @@ class Handler(BaseHTTPRequestHandler):
             self._page("<p class=err role=alert>Request too large or malformed.</p>" + STEP1, 413)
             return
         form = self._form(length)
-        if self.path == "/reauth-confirm":
+        if self.path in {"/scan", "/liberate"}:
+            name = self.path[1:]
+            if not secrets.compare_digest(form.get("csrf", "").encode(), REAUTH_CSRF.encode()):
+                self._page('<p class=err role=alert>Reload the page and try again.</p>' + STEP1, 403)
+                return
+            with _lock:
+                signing_in = bool(pending)
+            if signing_in or not start_job(name):
+                self._page('<p class=err role=alert>Another sign-in or job is already running.</p>'
+                           + STEP1, 409)
+                return
+            self.send_response(303)  # Post/Redirect/Get: a reload must not re-run the job
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path == "/reauth-confirm":
             email = form.get("email", "").strip()
             locale = form.get("locale", "").strip()
             self._page(
