@@ -15,6 +15,7 @@
 # While sleeping, this loop polls for it every couple of seconds and wakes early:
 #   scan     -> scan only (refresh accounts, no downloads, no hook)
 #   liberate -> liberate + post-sync hook (download what is pending)
+#   force    -> liberate --force + hook (also retry titles Audible recently refused)
 # Anything else (or no request) is the normal full cycle. Progress is published to a
 # status file the web page reads: state|mode|timestamp|result.
 set -u
@@ -58,8 +59,12 @@ while :; do
   fi
 
   if [ "${MODE}" != "scan" ]; then
-    echo "[libation-sync] $(date -Is) liberate starting"
-    LibationCli liberate || { echo "[libation-sync] WARN: liberate failed (rc=$?)"; RESULT=failed; }
+    echo "[libation-sync] $(date -Is) liberate starting (mode=${MODE})"
+    # force: also retry titles Libation is backing off on (Audible refused them) and ones
+    # missing from the last scan. Only ever requested by hand from the web helper.
+    LIBERATE_ARGS=()
+    [ "${MODE}" = "force" ] && LIBERATE_ARGS=(--force)
+    LibationCli liberate "${LIBERATE_ARGS[@]}" || { echo "[libation-sync] WARN: liberate failed (rc=$?)"; RESULT=failed; }
 
     if [ -x /hooks/post-sync.sh ]; then
       echo "[libation-sync] $(date -Is) running post-sync hook"
@@ -92,7 +97,7 @@ while :; do
     REQUESTED="$(head -c 16 "${REQUEST_FILE}" 2>/dev/null | tr -d '[:space:]')"
     rm -f "${REQUEST_FILE}" 2>/dev/null || true
     case "${REQUESTED}" in
-      scan|liberate) MODE="${REQUESTED}" ;;
+      scan|liberate|force) MODE="${REQUESTED}" ;;
     esac
     echo "[libation-sync] $(date -Is) on-demand request: ${MODE}"
   fi
