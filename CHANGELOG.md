@@ -13,6 +13,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `build.yml` also pushes the headless image to a **private** GHCR package, `ghcr.io/mdhmatt/libate` (`:headless`, `:headless-<libation-ver>`, `:headless-sha-<commit>`), so the homelab's Arcane can pull a CI-built image instead of building from git on the deploy host. Docker Hub tags are unchanged and stay public.
+
 ## [1.5.0] - 2026-11-30
 
 ### Fixed
