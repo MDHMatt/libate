@@ -9,48 +9,91 @@
 #
 # SYNC_INTERVAL: sleep between cycles (any `sleep` duration, e.g. 6h, 30m).
 #                Set to -1 to run a single cycle and exit.
+#
+# On-demand runs: the login web helper (a separate container that shares /config but
+# has no audiobook library mounted) writes "scan" or "liberate" into a request file.
+# While sleeping, this loop polls for it every couple of seconds and wakes early:
+#   scan     -> scan only (refresh accounts, no downloads, no hook)
+#   liberate -> liberate + post-sync hook (download what is pending)
+# Anything else (or no request) is the normal full cycle. Progress is published to a
+# status file the web page reads: state|mode|timestamp|result.
 set -u
 
 INTERVAL="${SYNC_INTERVAL:-6h}"
-JOB_LOCK="${LIBATION_JOB_LOCK:-${LIBATION_CONFIG_DIR:-/config}/.libation-job.lock}"
+CONFIG_DIR="${LIBATION_CONFIG_DIR:-/config}"
+REQUEST_FILE="${LIBATION_REQUEST_FILE:-${CONFIG_DIR}/.sync-request}"
+STATUS_FILE="${LIBATION_STATUS_FILE:-${CONFIG_DIR}/.sync-status}"
+
+# write_status <state> <mode> <result>; atomic so the page never reads a torn line.
+write_status() {
+  printf '%s|%s|%s|%s\n' "$1" "$2" "$(date '+%Y-%m-%d %H:%M:%S')" "$3" > "${STATUS_FILE}.tmp" 2>/dev/null \
+    && mv -f "${STATUS_FILE}.tmp" "${STATUS_FILE}" 2>/dev/null || true
+}
 
 echo "[libation-sync] starting; interval=${INTERVAL}; accounts configured: $(LibationCli export --help >/dev/null 2>&1 && echo cli-ok)"
 
+# A previous container killed mid-cycle would leave "running" behind and keep the web
+# buttons disabled forever; a stale request would also fire on boot. Clear both.
+rm -f "${REQUEST_FILE}" 2>/dev/null || true
+write_status idle full ok
+
+MODE=full
 while :; do
   # Re-stage config from the PERSISTENT volume each cycle. Upstream's entrypoint
   # only does this once at start, and it COPIES (only the DB is symlinked) - so an
   # account added later (e.g. by the login web helper, which writes straight to
   # /config via --libationFiles) would otherwise be invisible until a restart.
   for f in AccountsSettings.json Settings.json; do
-    if [ -s "${LIBATION_CONFIG_DIR:-/config}/$f" ]; then
-      cp -f "${LIBATION_CONFIG_DIR:-/config}/$f" "${LIBATION_CONFIG_INTERNAL:-/config-internal}/$f" 2>/dev/null || true
+    if [ -s "${CONFIG_DIR}/$f" ]; then
+      cp -f "${CONFIG_DIR}/$f" "${LIBATION_CONFIG_INTERNAL:-/config-internal}/$f" 2>/dev/null || true
     fi
   done
 
-  # Serialise with the web helper's manual scan/liberate (same flock file) so two
-  # LibationCli runs never write the SQLite DB together. Blocks until it is free.
-  if command -v flock >/dev/null 2>&1 && exec 9>"${JOB_LOCK}"; then
-    echo "[libation-sync] waiting for job lock"
-    flock 9
+  write_status running "${MODE}" ok
+  RESULT=ok
+
+  if [ "${MODE}" != "liberate" ]; then
+    echo "[libation-sync] $(date -Is) scan starting (all accounts)"
+    LibationCli scan || { echo "[libation-sync] WARN: scan failed (rc=$?)"; RESULT=failed; }
   fi
 
-  echo "[libation-sync] $(date -Is) scan starting (all accounts)"
-  LibationCli scan || echo "[libation-sync] WARN: scan failed (rc=$?)"
+  if [ "${MODE}" != "scan" ]; then
+    echo "[libation-sync] $(date -Is) liberate starting"
+    LibationCli liberate || { echo "[libation-sync] WARN: liberate failed (rc=$?)"; RESULT=failed; }
 
-  echo "[libation-sync] $(date -Is) liberate starting"
-  LibationCli liberate || echo "[libation-sync] WARN: liberate failed (rc=$?)"
-
-  exec 9>&-  # release the job lock before the hook
-
-  if [ -x /hooks/post-sync.sh ]; then
-    echo "[libation-sync] $(date -Is) running post-sync hook"
-    /hooks/post-sync.sh || echo "[libation-sync] WARN: post-sync hook failed (rc=$?)"
-  elif [ -f /hooks/post-sync.sh ]; then
-    # Bind-mounted from a repo checkout: the file may arrive without +x.
-    bash /hooks/post-sync.sh || echo "[libation-sync] WARN: post-sync hook failed (rc=$?)"
+    if [ -x /hooks/post-sync.sh ]; then
+      echo "[libation-sync] $(date -Is) running post-sync hook"
+      /hooks/post-sync.sh || echo "[libation-sync] WARN: post-sync hook failed (rc=$?)"
+    elif [ -f /hooks/post-sync.sh ]; then
+      # Bind-mounted from a repo checkout: the file may arrive without +x.
+      bash /hooks/post-sync.sh || echo "[libation-sync] WARN: post-sync hook failed (rc=$?)"
+    fi
   fi
+
+  write_status idle "${MODE}" "${RESULT}"
 
   [ "${INTERVAL}" = "-1" ] && { echo "[libation-sync] single-run mode, exiting"; break; }
   echo "[libation-sync] $(date -Is) cycle complete; sleeping ${INTERVAL}"
-  sleep "${INTERVAL}"
+
+  # Sleep, but wake early if the web helper left a request.
+  MODE=full
+  sleep "${INTERVAL}" &
+  sleeper=$!
+  while kill -0 "${sleeper}" 2>/dev/null; do
+    if [ -e "${REQUEST_FILE}" ]; then
+      kill "${sleeper}" 2>/dev/null || true
+      break
+    fi
+    sleep 2
+  done
+  wait "${sleeper}" 2>/dev/null || true
+
+  if [ -e "${REQUEST_FILE}" ]; then
+    REQUESTED="$(head -c 16 "${REQUEST_FILE}" 2>/dev/null | tr -d '[:space:]')"
+    rm -f "${REQUEST_FILE}" 2>/dev/null || true
+    case "${REQUESTED}" in
+      scan|liberate) MODE="${REQUESTED}" ;;
+    esac
+    echo "[libation-sync] $(date -Is) on-demand request: ${MODE}"
+  fi
 done

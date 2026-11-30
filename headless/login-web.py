@@ -22,7 +22,6 @@ the post-login URL.
 from __future__ import annotations
 
 import errno
-import fcntl
 import html
 import json
 import os
@@ -60,79 +59,85 @@ _start_lock = threading.Lock()
 REAUTH_CSRF = secrets.token_urlsafe(32)
 
 
-# --- Background jobs: scan (refresh accounts) / liberate (download pending) -------
-# One job at a time, run in a thread so the POST returns immediately (a liberate can
-# take hours). State is in-memory only; the page shows the latest result.
-JOBS = {"scan": ("scan", "Refresh accounts"), "liberate": ("liberate", "Download pending books")}
-_job_lock = threading.Lock()
-job_state: dict = {"running": None, "last": None}
+# --- Library actions: ask the sync loop to scan / liberate -------------------------
+# This container deliberately has no audiobook library or hook mounts, so it must NOT
+# run `liberate` itself (the files would land in its own filesystem). Instead the page
+# drops a request file on the shared /config volume; headless/sync-loop.sh (in the
+# libation-sync container, which has the right mounts) picks it up within a couple of
+# seconds, runs it, and reports progress through a status file this page reads back.
+REQUEST_PATH = os.environ.get("LIBATION_REQUEST_FILE", str(Path(LIBATION_FILES) / ".sync-request"))
+STATUS_PATH = os.environ.get("LIBATION_STATUS_FILE", str(Path(LIBATION_FILES) / ".sync-status"))
+# action -> (request value, button label, what the loop runs)
+ACTIONS = {
+    "scan": ("scan", "Refresh accounts"),
+    "liberate": ("liberate", "Download pending books"),
+}
+MODE_LABEL = {"full": "Scheduled sync", "scan": "Refresh accounts", "liberate": "Download pending books"}
 
 
-# Shared with headless/sync-loop.sh (flock on the same file) so a manual job and the
-# scheduled cycle can never touch Libation's SQLite database at the same time.
-LOCK_PATH = os.environ.get("LIBATION_JOB_LOCK", str(Path(LIBATION_FILES) / ".libation-job.lock"))
-
-
-def _run_job(name: str, lock_fd: int) -> None:
-    started = time.strftime("%Y-%m-%d %H:%M:%S")
+def read_status() -> dict[str, str] | None:
+    """Parse the loop's status file: state|mode|timestamp|result (None if absent/odd)."""
     try:
-        res = subprocess.run(
-            [LIBATION_CLI, JOBS[name][0], "--libationFiles", LIBATION_FILES],
-            capture_output=True, text=True, timeout=6 * 3600,
-        )
-        ok, tail = res.returncode == 0, ((res.stdout or "") + (res.stderr or ""))[-1500:]
-    except Exception as exc:  # noqa: BLE001 - surface anything to the page
-        ok, tail = False, f"Could not run: {exc}"
-    os.close(lock_fd)  # releases the flock
-    with _job_lock:
-        job_state["running"] = None
-        job_state["last"] = {"name": name, "ok": ok, "started": started,
-                             "finished": time.strftime("%Y-%m-%d %H:%M:%S"), "tail": tail}
+        parts = Path(STATUS_PATH).read_text(encoding="utf-8").strip().split("|")
+    except OSError:
+        return None
+    if len(parts) != 4 or parts[0] not in {"idle", "running"}:
+        return None
+    return dict(zip(("state", "mode", "time", "result"), parts))
 
 
-def start_job(name: str) -> str | None:
-    """Start `name` in the background. Returns None on success, else why it did not start."""
-    with _job_lock:
-        if job_state["running"]:
-            return "Another job is already running."
-        try:
-            lock_fd = os.open(LOCK_PATH, os.O_WRONLY | os.O_CREAT, 0o600)
-        except OSError as exc:
-            return f"Cannot open the job lock ({exc.strerror}); nothing was started."
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(lock_fd)
-            return "The scheduled sync is mid-cycle; try again when it finishes."
-        job_state["running"] = {"name": name, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
-    threading.Thread(target=_run_job, args=(name, lock_fd), daemon=True).start()
+def request_pending() -> bool:
+    return os.path.exists(REQUEST_PATH)
+
+
+def request_sync(action: str) -> str | None:
+    """Queue `action` for the sync loop. Returns None on success, else why not."""
+    status = read_status()
+    if status and status["state"] == "running":
+        return "The sync service is busy; wait for it to finish."
+    try:
+        # O_EXCL: if a request is already waiting, do not overwrite it.
+        fd = os.open(REQUEST_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
+    except FileExistsError:
+        return "A request is already waiting for the sync service."
+    except OSError as exc:
+        return f"Cannot write the request ({exc.strerror}); nothing was queued."
+    with os.fdopen(fd, "w") as stream:
+        stream.write(ACTIONS[action][0] + "\n")
     return None
 
 
 def actions_panel() -> str:
-    with _job_lock:
-        running, last = job_state["running"], job_state["last"]
-    disabled = " disabled" if running else ""
+    status, queued = read_status(), request_pending()
+    busy = queued or bool(status and status["state"] == "running")
+    disabled = " disabled" if busy else ""
     out = ['<div class=step><h2 style="font-size:1.1rem">Library actions</h2>',
            '<p>Refresh accounts checks Audible for new purchases. Download pending books '
-           'fetches everything not yet downloaded and can take a long time.</p>']
-    for name, (_, label) in JOBS.items():
+           'fetches everything not yet downloaded and can take a long time. Both run in the '
+           'sync service, so they never overlap the scheduled sync.</p>']
+    for name, (_, label) in ACTIONS.items():
         out.append(
             f'<form method="post" action="/{name}" class=inline>'
             f'<input type="hidden" name="csrf" value="{REAUTH_CSRF}">'
             f'<button type="submit"{disabled}>{html.escape(label)}</button></form>')
-    if running:
-        out.append(f'<p role="status"><strong>{html.escape(JOBS[running["name"]][1])}</strong> '
-                   f'running since {html.escape(running["started"])}. '
+    if status and status["state"] == "running":
+        out.append(f'<p role="status"><strong>{html.escape(MODE_LABEL.get(status["mode"], status["mode"]))}'
+                   f'</strong> running since {html.escape(status["time"])}. '
                    '<a href="/">Refresh status</a></p>')
-    elif last:
-        cls = "ok" if last["ok"] else "err"
-        verdict = "finished" if last["ok"] else "failed"
-        out.append(f'<p class={cls} role="status"><strong>{html.escape(JOBS[last["name"]][1])}</strong> '
-                   f'{verdict} at {html.escape(last["finished"])}.</p>'
-                   f'<details><summary>Output</summary><pre>{html.escape(last["tail"])}</pre></details>')
-    out.append('<p class=muted>These share a lock with the scheduled sync, so they cannot '
-               'overlap it.</p></div>')
+    elif queued:
+        out.append('<p role="status">Requested; waiting for the sync service to pick it up. '
+                   '<a href="/">Refresh status</a></p>')
+    elif status:
+        ok = status["result"] == "ok"
+        verdict = "finished" if ok else "reported a problem"
+        out.append(f'<p class={"ok" if ok else "err"} role="status">'
+                   f'<strong>{html.escape(MODE_LABEL.get(status["mode"], status["mode"]))}</strong> '
+                   f'{verdict} at {html.escape(status["time"])}. '
+                   'Details are in the libation-sync container log.</p>')
+    else:
+        out.append('<p class=muted>No sync status yet - the sync service writes it after it '
+                   'starts.</p>')
+    out.append('</div>')
     return "".join(out)
 
 
@@ -580,18 +585,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         form = self._form(length)
         if self.path in {"/scan", "/liberate"}:
-            name = self.path[1:]
             if not secrets.compare_digest(form.get("csrf", "").encode(), REAUTH_CSRF.encode()):
                 self._page('<p class=err role=alert>Reload the page and try again.</p>' + STEP1, 403)
                 return
             with _lock:
                 signing_in = bool(pending)
             problem = ("A sign-in is in progress; finish it first." if signing_in
-                       else start_job(name))
+                       else request_sync(self.path[1:]))
             if problem:
                 self._page(f'<p class=err role=alert>{html.escape(problem)}</p>' + STEP1, 409)
                 return
-            self.send_response(303)  # Post/Redirect/Get: a reload must not re-run the job
+            self.send_response(303)  # Post/Redirect/Get: a reload must not queue it twice
             self.send_header("Location", "/")
             self.send_header("Content-Length", "0")
             self.end_headers()
