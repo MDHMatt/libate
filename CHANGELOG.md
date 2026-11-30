@@ -13,6 +13,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-11-30
+
+### Changed
+- `login-web.py`: page max width raised from 50rem to 64rem so the accounts table (now with Books / Downloaded / Pending and Re-authenticate columns) fits without scrolling.
+
+### Fixed
+- `login-web.py`: text inputs no longer overflow their container (`box-sizing: border-box`).
+
 ### Added
 - `build.yml` also pushes the headless image to a **private** GHCR package, `ghcr.io/mdhmatt/libate` (`:headless`, `:headless-<libation-ver>`, `:headless-sha-<commit>`), so the homelab's Arcane can pull a CI-built image instead of building from git on the deploy host. Docker Hub tags are unchanged and stay public.
 
@@ -119,7 +127,8 @@ tagged releases, a static-analysis CI gate, an accessible (WCAG 2.2 AA) web logi
 - Docs: `CLAUDE.md` / `README` corrected — they claimed Libation 13.1.1 (actual 13.7.5) and described only
   the GUI container.
 
-[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/MDHMatt/libate/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/MDHMatt/libate/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/MDHMatt/libate/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/MDHMatt/libate/compare/v1.2.0...v1.3.0
