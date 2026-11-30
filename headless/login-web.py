@@ -455,11 +455,11 @@ PAGE = """<!doctype html>
 <meta name="robots" content="noindex,nofollow">
 <title>Libation - Audible account sign-in</title>
 <style>
- body{{font-family:system-ui,sans-serif;max-width:50rem;margin:2rem auto;padding:0 1rem;line-height:1.5}}
+ body{{font-family:system-ui,sans-serif;max-width:64rem;margin:2rem auto;padding:0 1rem;line-height:1.5}}
  h1{{font-size:1.4rem}} label{{display:block;margin:.75rem 0 .25rem;font-weight:600}}
  /* Border contrast: #767676 clears 3:1 on white / #8b8f96 clears 3:1 on the dark
     input background (WCAG 1.4.11 Non-text Contrast). */
- input,textarea{{width:100%;padding:.5rem;font:inherit;border:1px solid #767676;border-radius:6px}}
+ input,textarea{{box-sizing:border-box;width:100%;padding:.5rem;font:inherit;border:1px solid #767676;border-radius:6px}}
  button{{min-height:44px;margin-top:1rem;padding:.6rem 1.1rem;font:inherit;border:0;border-radius:6px;
         background:#2d6cdf;color:#fff;cursor:pointer}}
  pre{{background:#f4f4f4;padding:.75rem;border-radius:6px;overflow-x:auto;white-space:pre-wrap}}
