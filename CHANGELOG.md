@@ -13,6 +13,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `login-web.py`: **Refresh accounts** (`LibationCli scan`) and **Download pending books**
+  (`LibationCli liberate`) buttons. Jobs run in the background, one at a time, CSRF-protected,
+  with the last result and output tail shown on the page. They share an `flock` job lock
+  (`/config/.libation-job.lock`, override with `LIBATION_JOB_LOCK`) with `sync-loop.sh`, so a manual
+  job and a scheduled cycle never run `LibationCli` against the database together.
+
+### Changed
+- `login-web.py`: page max width raised from 44rem to 50rem.
+
 ## [1.3.0] - 2026-10-05
 
 ### Added
