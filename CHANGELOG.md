@@ -13,6 +13,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-11-30
+
+### Added
+- `login-web.py`: **Retry refused books** button, which runs `LibationCli liberate --force` through the sync loop. Libation backs off (about a day, up to 30 days) on titles Audible refused a licence for, so Download pending books skips them; `--force` is Libation's documented override, and it does not re-download books you already have. Manual only, with a one-per-hour cooldown to avoid adding Audible throttling. `sync-loop.sh` accepts a `force` request.
+
 ## [1.5.1] - 2026-11-30
 
 ### Changed
@@ -127,7 +132,8 @@ tagged releases, a static-analysis CI gate, an accessible (WCAG 2.2 AA) web logi
 - Docs: `CLAUDE.md` / `README` corrected — they claimed Libation 13.1.1 (actual 13.7.5) and described only
   the GUI container.
 
-[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.5.1...HEAD
+[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/MDHMatt/libate/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/MDHMatt/libate/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/MDHMatt/libate/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/MDHMatt/libate/compare/v1.3.0...v1.4.0

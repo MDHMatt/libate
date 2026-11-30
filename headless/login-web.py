@@ -71,8 +71,14 @@ STATUS_PATH = os.environ.get("LIBATION_STATUS_FILE", str(Path(LIBATION_FILES) / 
 ACTIONS = {
     "scan": ("scan", "Refresh accounts"),
     "liberate": ("liberate", "Download pending books"),
+    "force": ("force", "Retry refused books"),
 }
-MODE_LABEL = {"full": "Scheduled sync", "scan": "Refresh accounts", "liberate": "Download pending books"}
+MODE_LABEL = {"full": "Scheduled sync", "scan": "Refresh accounts", "liberate": "Download pending books",
+              "force": "Retry refused books"}
+# `liberate --force` overrides Libation's back-off for titles Audible refused, so repeated
+# presses add Audible traffic (which itself risks throttling). One per hour per process.
+FORCE_COOLDOWN = 3600
+_last_force = 0.0
 
 
 def read_status() -> dict[str, str] | None:
@@ -92,9 +98,13 @@ def request_pending() -> bool:
 
 def request_sync(action: str) -> str | None:
     """Queue `action` for the sync loop. Returns None on success, else why not."""
+    global _last_force
     status = read_status()
     if status and status["state"] == "running":
         return "The sync service is busy; wait for it to finish."
+    if action == "force" and time.monotonic() - _last_force < FORCE_COOLDOWN and _last_force:
+        wait = int((FORCE_COOLDOWN - (time.monotonic() - _last_force)) / 60) + 1
+        return f"Retry refused books was used recently; try again in about {wait} minutes."
     try:
         # O_EXCL: if a request is already waiting, do not overwrite it.
         fd = os.open(REQUEST_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
@@ -104,6 +114,8 @@ def request_sync(action: str) -> str | None:
         return f"Cannot write the request ({exc.strerror}); nothing was queued."
     with os.fdopen(fd, "w") as stream:
         stream.write(ACTIONS[action][0] + "\n")
+    if action == "force":
+        _last_force = time.monotonic()
     return None
 
 
@@ -113,8 +125,10 @@ def actions_panel() -> str:
     disabled = " disabled" if busy else ""
     out = ['<div class=step><h2 style="font-size:1.1rem">Library actions</h2>',
            '<p>Refresh accounts checks Audible for new purchases. Download pending books '
-           'fetches everything not yet downloaded and can take a long time. Both run in the '
-           'sync service, so they never overlap the scheduled sync.</p>']
+           'fetches everything not yet downloaded and can take a long time. Libation waits '
+           'before re-asking Audible for titles it refused, so those are skipped; Retry refused '
+           'books overrides that wait (use it after re-authenticating, not repeatedly). All run '
+           'in the sync service, so they never overlap the scheduled sync.</p>']
     for name, (_, label) in ACTIONS.items():
         out.append(
             f'<form method="post" action="/{name}" class=inline>'
@@ -584,7 +598,7 @@ class Handler(BaseHTTPRequestHandler):
             self._page("<p class=err role=alert>Request too large or malformed.</p>" + STEP1, 413)
             return
         form = self._form(length)
-        if self.path in {"/scan", "/liberate"}:
+        if self.path in {"/scan", "/liberate", "/force"}:
             if not secrets.compare_digest(form.get("csrf", "").encode(), REAUTH_CSRF.encode()):
                 self._page('<p class=err role=alert>Reload the page and try again.</p>' + STEP1, 403)
                 return
