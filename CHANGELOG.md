@@ -13,6 +13,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-11-30
+
 ### Added
 - `login-web.py`: **Refresh accounts** (`LibationCli scan`) and **Download pending books**
   (`LibationCli liberate`) buttons. Jobs run in the background, one at a time, CSRF-protected,
@@ -105,7 +107,8 @@ tagged releases, a static-analysis CI gate, an accessible (WCAG 2.2 AA) web logi
 - Docs: `CLAUDE.md` / `README` corrected — they claimed Libation 13.1.1 (actual 13.7.5) and described only
   the GUI container.
 
-[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/MDHMatt/libate/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/MDHMatt/libate/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/MDHMatt/libate/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/MDHMatt/libate/compare/v1.0.0...v1.1.0
