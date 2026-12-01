@@ -13,6 +13,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-01
+
+### Fixed
+- `login-web.py`: accounts whose Authenticated status is `legacy` or `re-login needed` (Libation's wording for an obsolete Audible device registration, which makes Audible refuse download licences) showed "Unavailable" with no way to sign in again. They now get the **Re-authenticate** button and a "sign in again" flag in the Authenticated column (text, not colour alone).
+
 ## [1.7.0] - 2026-12-01
 
 ### Added
@@ -140,7 +145,8 @@ tagged releases, a static-analysis CI gate, an accessible (WCAG 2.2 AA) web logi
 - Docs: `CLAUDE.md` / `README` corrected — they claimed Libation 13.1.1 (actual 13.7.5) and described only
   the GUI container.
 
-[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/MDHMatt/libate/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/MDHMatt/libate/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/MDHMatt/libate/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/MDHMatt/libate/compare/v1.5.0...v1.5.1
