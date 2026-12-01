@@ -16,6 +16,7 @@
 #   scan     -> scan only (refresh accounts, no downloads, no hook)
 #   liberate -> liberate + post-sync hook (download what is pending)
 #   force    -> liberate --force + hook (also retry titles Audible recently refused)
+#   retry:<ASIN> -> liberate <ASIN> + hook (one named title; no scan, Libation clears its back-off)
 # Anything else (or no request) is the normal full cycle. Progress is published to a
 # status file the web page reads: state|mode|timestamp|result.
 set -u
@@ -39,6 +40,7 @@ rm -f "${REQUEST_FILE}" 2>/dev/null || true
 write_status idle full ok
 
 MODE=full
+ASIN=
 while :; do
   # Re-stage config from the PERSISTENT volume each cycle. Upstream's entrypoint
   # only does this once at start, and it COPIES (only the DB is symlinked) - so an
@@ -53,7 +55,9 @@ while :; do
   write_status running "${MODE}" ok
   RESULT=ok
 
-  if [ "${MODE}" != "liberate" ]; then
+  # A single-title retry skips the scan: naming an ASIN attempts it regardless, and one
+  # fewer Audible round trip is the point of retrying just one.
+  if [ "${MODE}" != "liberate" ] && [ "${MODE}" != "retry" ]; then
     echo "[libation-sync] $(date -Is) scan starting (all accounts)"
     LibationCli scan || { echo "[libation-sync] WARN: scan failed (rc=$?)"; RESULT=failed; }
   fi
@@ -64,6 +68,8 @@ while :; do
     # missing from the last scan. Only ever requested by hand from the web helper.
     LIBERATE_ARGS=()
     [ "${MODE}" = "force" ] && LIBERATE_ARGS=(--force)
+    # retry: ASIN was validated as 10 uppercase letters/digits when the request was read.
+    [ "${MODE}" = "retry" ] && LIBERATE_ARGS=("${ASIN}")
     LibationCli liberate "${LIBERATE_ARGS[@]}" || { echo "[libation-sync] WARN: liberate failed (rc=$?)"; RESULT=failed; }
 
     if [ -x /hooks/post-sync.sh ]; then
@@ -82,6 +88,7 @@ while :; do
 
   # Sleep, but wake early if the web helper left a request.
   MODE=full
+  ASIN=
   sleep "${INTERVAL}" &
   sleeper=$!
   while kill -0 "${sleeper}" 2>/dev/null; do
@@ -94,10 +101,19 @@ while :; do
   wait "${sleeper}" 2>/dev/null || true
 
   if [ -e "${REQUEST_FILE}" ]; then
-    REQUESTED="$(head -c 16 "${REQUEST_FILE}" 2>/dev/null | tr -d '[:space:]')"
+    REQUESTED="$(head -c 32 "${REQUEST_FILE}" 2>/dev/null | tr -d '[:space:]')"
     rm -f "${REQUEST_FILE}" 2>/dev/null || true
     case "${REQUESTED}" in
       scan|liberate|force) MODE="${REQUESTED}" ;;
+      retry:*)
+        # The request file is writable by the web helper, so never pass its text to
+        # LibationCli unchecked: only a bare ASIN (10 uppercase letters/digits) is accepted.
+        if [[ "${REQUESTED#retry:}" =~ ^[A-Z0-9]{10}$ ]]; then
+          MODE=retry
+          ASIN="${REQUESTED#retry:}"
+        else
+          echo "[libation-sync] ignoring malformed retry request"
+        fi ;;
     esac
     echo "[libation-sync] $(date -Is) on-demand request: ${MODE}"
   fi
