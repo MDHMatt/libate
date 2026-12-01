@@ -77,11 +77,19 @@ ACTIONS = {
     "force": ("force", "Retry refused books"),
 }
 MODE_LABEL = {"full": "Scheduled sync", "scan": "Refresh accounts", "liberate": "Download pending books",
-              "force": "Retry refused books"}
+              "force": "Retry refused books", "retry": "Retry one title"}
 # `liberate --force` overrides Libation's back-off for titles Audible refused, so repeated
 # presses add Audible traffic (which itself risks throttling). One per hour per process.
 FORCE_COOLDOWN = 3600
 _last_force = 0.0
+# Retrying ONE title is gentler, but the same title is not worth re-asking within the hour
+# (Libation resets its back-off on every explicit attempt, so spamming it only adds traffic).
+ASIN_RE = re.compile(r"[A-Z0-9]{10}")
+RETRY_COOLDOWN = 3600
+_last_retry: dict[str, float] = {}
+# DownloadFailureKind, as Libation stores it (do not renumber upstream) -> plain wording.
+FAILURE_KIND = {0: "Audible denied a download licence", 1: "Audible has no audio yet",
+                2: "Possible Audible outage or throttling"}
 
 
 def read_status() -> dict[str, str] | None:
@@ -99,8 +107,11 @@ def request_pending() -> bool:
     return os.path.exists(REQUEST_PATH)
 
 
-def request_sync(action: str) -> str | None:
-    """Queue `action` for the sync loop. Returns None on success, else why not."""
+def request_sync(action: str, asin: str = "") -> str | None:
+    """Queue `action` for the sync loop. Returns None on success, else why not.
+
+    action "retry" needs `asin`: one title, written as "retry:<ASIN>".
+    """
     global _last_force
     status = read_status()
     if status and status["state"] == "running":
@@ -108,6 +119,13 @@ def request_sync(action: str) -> str | None:
     if action == "force" and time.monotonic() - _last_force < FORCE_COOLDOWN and _last_force:
         wait = int((FORCE_COOLDOWN - (time.monotonic() - _last_force)) / 60) + 1
         return f"Retry refused books was used recently; try again in about {wait} minutes."
+    if action == "retry":
+        if not ASIN_RE.fullmatch(asin):
+            return "That is not a valid title id."
+        last = _last_retry.get(asin)
+        if last and time.monotonic() - last < RETRY_COOLDOWN:
+            wait = int((RETRY_COOLDOWN - (time.monotonic() - last)) / 60) + 1
+            return f"That title was retried recently; try again in about {wait} minutes."
     try:
         # O_EXCL: if a request is already waiting, do not overwrite it.
         fd = os.open(REQUEST_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
@@ -116,10 +134,94 @@ def request_sync(action: str) -> str | None:
     except OSError as exc:
         return f"Cannot write the request ({exc.strerror}); nothing was queued."
     with os.fdopen(fd, "w") as stream:
-        stream.write(ACTIONS[action][0] + "\n")
+        stream.write((f"retry:{asin}" if action == "retry" else ACTIONS[action][0]) + "\n")
     if action == "force":
         _last_force = time.monotonic()
+    elif action == "retry":
+        _last_retry[asin] = time.monotonic()
     return None
+
+
+def refused_titles() -> list[dict]:
+    """Titles Libation is currently backing off on, soonest retry first.
+
+    Read-only from Libation's DownloadAttemptFailures table (RetryAfter in the future).
+    Any failure - no database yet, an older Libation without the table - degrades to an
+    empty list so the page still renders.
+    """
+    db = os.environ.get("LIBATION_DB", "/db/LibationContext.db")
+    if not os.path.exists(db):
+        return []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        rows = con.execute(
+            "SELECT f.AudibleProductId, COALESCE(b.Title, ''), f.Account, f.Kind, "
+            "       f.ConsecutiveFailures, f.LastFailedAtUtcTicks, f.RetryAfterUtcTicks, "
+            "       COALESCE(f.Reason, '') "
+            "FROM DownloadAttemptFailures f "
+            "LEFT JOIN Books b ON b.AudibleProductId = f.AudibleProductId "
+            "WHERE f.RetryAfterUtcTicks > ? "
+            "ORDER BY f.RetryAfterUtcTicks, b.Title",
+            (_utc_ticks_now(),),
+        ).fetchall()
+        con.close()
+    except Exception:  # noqa: BLE001 - the page must render regardless
+        return []
+    return [{"asin": str(a), "title": str(t), "account": str(acc), "kind": int(k),
+             "tries": int(n), "failed": int(lf), "retry": int(ra), "reason": str(r)}
+            for a, t, acc, k, n, lf, ra, r in rows]
+
+
+def _utc_ticks_now() -> int:
+    """Current time as .NET UTC ticks (100 ns since 0001-01-01), Libation's stored form."""
+    return int(time.time() * 10_000_000) + 621_355_968_000_000_000
+
+
+def _ticks_to_local(ticks: int) -> str:
+    seconds = (ticks - 621_355_968_000_000_000) / 10_000_000
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(seconds))
+    except (OverflowError, OSError, ValueError):
+        return "unknown"
+
+
+def refused_panel() -> str:
+    """List refused titles with why, when Libation will try again, and a per-title retry."""
+    titles = refused_titles()
+    if not titles:
+        return ('<div class=step><h2 style="font-size:1.1rem">Titles Audible refused</h2>'
+                '<p class=muted>None waiting. Libation has not recorded any refused titles that '
+                'it is currently backing off on.</p></div>')
+    status, queued = read_status(), request_pending()
+    busy = queued or bool(status and status["state"] == "running")
+    out = ['<div class=step><h2 style="font-size:1.1rem">Titles Audible refused</h2>',
+           '<p>Libation is waiting before asking Audible about these again, and will retry each '
+           'by itself on the date shown. Retry now asks for just that one title, which is much '
+           'gentler than Retry refused books; wait for the result before trying another.</p>',
+           '<div class=wrap tabindex="0" role="region" aria-label="Titles Audible refused">'
+           '<table><caption>Refused titles</caption><thead><tr>'
+           '<th scope="col">Title</th><th scope="col">Why</th><th scope="col">Tries</th>'
+           '<th scope="col">Last tried</th><th scope="col">Next automatic try</th>'
+           '<th scope="col">Action</th></tr></thead><tbody>']
+    for item in titles:
+        label = item["title"] or item["asin"]
+        why = FAILURE_KIND.get(item["kind"], "An earlier failure")
+        if item["reason"]:
+            why += f" ({item['reason']})"
+        disabled = " disabled" if busy else ""
+        out.append(
+            f'<tr><th scope="row">{html.escape(label)}'
+            f'<br><span class=muted>{html.escape(item["asin"])}</span></th>'
+            f'<td>{html.escape(why)}</td><td>{item["tries"]}</td>'
+            f'<td>{html.escape(_ticks_to_local(item["failed"]))}</td>'
+            f'<td>{html.escape(_ticks_to_local(item["retry"]))}</td>'
+            '<td><form method="post" action="/retry" class=inline>'
+            f'<input type="hidden" name="csrf" value="{REAUTH_CSRF}">'
+            f'<input type="hidden" name="asin" value="{html.escape(item["asin"])}">'
+            f'<button type="submit"{disabled} aria-label="Retry now: {html.escape(label)}">'
+            'Retry now</button></form></td></tr>')
+    out.append('</tbody></table></div></div>')
+    return "".join(out)
 
 
 def actions_panel() -> str:
@@ -545,6 +647,7 @@ PAGE = """<!doctype html>
 <h1>Libation - manage Audible sign-ins</h1>
 {body}
 {actions}
+{refused}
 <div class=step>
 <h2 style="font-size:1.1rem">Configured accounts</h2>
 <p>Re-authenticate signs the selected account out of Libation, then starts a fresh Amazon
@@ -603,7 +706,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _page(self, body: str, code: int = 200) -> None:
-        self._send(PAGE.format(body=body, accounts=accounts_table(), actions=actions_panel()), code)
+        self._send(PAGE.format(body=body, accounts=accounts_table(), actions=actions_panel(),
+                               refused=refused_panel()), code)
 
     def _content_length(self) -> int:
         """Declared body length, or -1 if it is malformed or over MAX_BODY."""
@@ -645,6 +749,27 @@ class Handler(BaseHTTPRequestHandler):
                 signing_in = bool(pending)
             problem = ("A sign-in is in progress; finish it first." if signing_in
                        else request_sync(self.path[1:]))
+            if problem:
+                self._page(f'<p class=err role=alert>{html.escape(problem)}</p>' + STEP1, 409)
+                return
+            self.send_response(303)  # Post/Redirect/Get: a reload must not queue it twice
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path == "/retry":
+            if not secrets.compare_digest(form.get("csrf", "").encode(), REAUTH_CSRF.encode()):
+                self._page('<p class=err role=alert>Reload the page and try again.</p>' + STEP1, 403)
+                return
+            asin = form.get("asin", "").strip()
+            with _lock:
+                signing_in = bool(pending)
+            if signing_in:
+                problem = "A sign-in is in progress; finish it first."
+            elif asin not in {item["asin"] for item in refused_titles()}:
+                # Only titles Libation is actually backing off on; the list may have moved on.
+                problem = "That title is no longer waiting. Reload the page."
+            else:
+                problem = request_sync("retry", asin)
             if problem:
                 self._page(f'<p class=err role=alert>{html.escape(problem)}</p>' + STEP1, 409)
                 return

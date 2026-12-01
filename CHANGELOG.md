@@ -13,6 +13,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-01
+
+### Added
+- `login-web.py`: a **Titles Audible refused** panel listing every title Libation is currently backing off on (title, Audible's reason, number of tries, last try, and the date Libation will try again by itself). Read-only from Libation's `DownloadAttemptFailures` table; if the table or database is missing the panel simply shows none.
+- `login-web.py`: a per-title **Retry now** button, which runs `LibationCli liberate <ASIN>` for that one title through the sync loop. Much gentler on Audible than **Retry refused books**, which re-asks for everything. CSRF-guarded, only offered for titles currently in the refused list, one retry per title per hour, and refused while the sync service is busy or a sign-in is in progress.
+- `sync-loop.sh`: accepts a `retry:<ASIN>` request. It skips the scan for a single-title retry, and only a bare ASIN (10 uppercase letters or digits) is passed to LibationCli.
+
 ## [1.7.1] - 2026-12-01
 
 ### Fixed
@@ -145,7 +152,8 @@ tagged releases, a static-analysis CI gate, an accessible (WCAG 2.2 AA) web logi
 - Docs: `CLAUDE.md` / `README` corrected — they claimed Libation 13.1.1 (actual 13.7.5) and described only
   the GUI container.
 
-[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.7.1...HEAD
+[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/MDHMatt/libate/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/MDHMatt/libate/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/MDHMatt/libate/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/MDHMatt/libate/compare/v1.5.1...v1.6.0
