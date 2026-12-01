@@ -155,7 +155,13 @@ def actions_panel() -> str:
     return "".join(out)
 
 
-def sign_out(email: str, locale: str) -> str:
+def _edit_account(email: str, locale: str, change) -> str:
+    """Apply change(accounts, account) to exactly one saved account; return the backup name.
+
+    Shared by sign-out and removal so both get the same safety: the match must be unique,
+    a protected backup is written first, and the file is replaced atomically only if it
+    did not change underneath us.
+    """
     path = Path(LIBATION_FILES) / "AccountsSettings.json"
     original = path.read_bytes()
     document = json.loads(original.decode("utf-8-sig"))
@@ -177,11 +183,7 @@ def sign_out(email: str, locale: str) -> str:
         stream.write(original)
         stream.flush()
         os.fsync(stream.fileno())
-    matches[0]["IdentityTokens"] = {
-        "LocaleName": locale,
-        "ExistingAccessToken": {"TokenValue": "Atna|", "Expires": "0001-01-01T00:00:00"},
-        "PrivateKey": None, "AdpToken": None, "RefreshToken": None, "Cookies": [],
-    }
+    change(accounts, matches[0])
     descriptor, temporary = tempfile.mkstemp(prefix=".reauth-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "wb") as stream:
@@ -191,12 +193,30 @@ def sign_out(email: str, locale: str) -> str:
             stream.flush()
             os.fsync(stream.fileno())
         if path.read_bytes() != original:
-            raise ValueError("Accounts changed during sign-out; nothing was replaced. Retry.")
+            raise ValueError("Accounts changed during the edit; nothing was replaced. Retry.")
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
     return backup.name
+
+
+def sign_out(email: str, locale: str) -> str:
+    """Clear one account's saved sign-in (tokens, keys, cookies); keep the account itself."""
+    def clear(_accounts: list, account: dict) -> None:
+        account["IdentityTokens"] = {
+            "LocaleName": locale,
+            "ExistingAccessToken": {"TokenValue": "Atna|", "Expires": "0001-01-01T00:00:00"},
+            "PrivateKey": None, "AdpToken": None, "RefreshToken": None, "Cookies": [],
+        }
+    return _edit_account(email, locale, clear)
+
+
+def remove_account(email: str, locale: str) -> str:
+    """Delete one account from Libation's account file. Books already imported are kept."""
+    def drop(accounts: list, account: dict) -> None:
+        accounts.remove(account)
+    return _edit_account(email, locale, drop)
 
 
 def reap_stale() -> None:
@@ -398,7 +418,7 @@ def accounts_table() -> str:
     # Append the library columns - the accounts table alone can't tell you whether
     # an account actually imported anything.
     original_header = [cell.strip().lower() for cell in header]
-    header = header + ["Books", "Downloaded", "Pending", "Sign-in"]
+    header = header + ["Books", "Downloaded", "Pending", "Actions"]
     width = len(header)
     out = ["<table><caption>Configured Audible accounts</caption><thead><tr>"]
     out += [f'<th scope="col">{html.escape(c)}</th>' for c in header]
@@ -437,18 +457,30 @@ def accounts_table() -> str:
         email = account_fields.get("account id", "")
         locale = account_fields.get("locale", "")
         authenticated = account_fields.get("authenticated", "").lower()
+        cell = []
         if email and locale and authenticated in {"yes", "no"}:
-            out.append(
-                '<td><form method="post" action="/reauth-confirm">'
+            cell.append(
+                '<form class=inline method="post" action="/reauth-confirm">'
                 f'<input type="hidden" name="email" value="{html.escape(email)}">'
                 f'<input type="hidden" name="locale" value="{html.escape(locale)}">'
                 '<button type="submit" '
                 f'aria-label="Re-authenticate {html.escape(email)} ({html.escape(locale)})">'
-                'Re-authenticate</button></form></td>'
+                'Re-authenticate</button></form>'
             )
         else:
-            out.append('<td>Already signed in</td>' if authenticated == "yes" else '<td>Unavailable</td>')
-        out.append("</tr>")
+            cell.append('Already signed in' if authenticated == "yes" else 'Unavailable')
+        if email and locale:
+            # Removal is offered for every account, including ones whose sign-in state the
+            # table cannot parse - that is exactly when you need a way to start over.
+            cell.append(
+                '<form class=inline method="post" action="/remove-confirm">'
+                f'<input type="hidden" name="email" value="{html.escape(email)}">'
+                f'<input type="hidden" name="locale" value="{html.escape(locale)}">'
+                '<button type="submit" '
+                f'aria-label="Remove {html.escape(email)} ({html.escape(locale)})">'
+                'Remove</button></form>'
+            )
+        out.append("<td>" + " ".join(cell) + "</td></tr>")
     if len(data) > 1 and totals["books"]:
         out.append(f'<tr><td colspan="{width - 4}"><strong>Total</strong></td>'
                    f'<td><strong>{totals["books"]}</strong></td>'
@@ -629,6 +661,52 @@ class Handler(BaseHTTPRequestHandler):
                 f'<input type="hidden" name="locale" value="{html.escape(locale)}">'
                 '<button type="submit">Sign out and continue</button></form>'
                 '<p><a href="/">Cancel without changes</a></p></div>')
+        elif self.path == "/remove-confirm":
+            email = form.get("email", "").strip()
+            locale = form.get("locale", "").strip()
+            self._page(
+                '<div class=step><h2>Remove this account?</h2>'
+                f'<p>Account: {html.escape(email)} ({html.escape(locale)}).</p>'
+                '<p>This deletes the account and its saved sign-in from Libation. Books already '
+                'in the library, and the audiobook files, are kept. It does not touch your '
+                'Amazon account or its registered devices. To use the account again, sign in '
+                'again from the form below. A protected recovery copy of the account file is '
+                'saved in the config directory first.</p>'
+                '<form method="post" action="/remove">'
+                f'<input type="hidden" name="csrf" value="{REAUTH_CSRF}">'
+                f'<input type="hidden" name="email" value="{html.escape(email)}">'
+                f'<input type="hidden" name="locale" value="{html.escape(locale)}">'
+                '<button type="submit">Remove account</button></form>'
+                '<p><a href="/">Cancel without changes</a></p></div>')
+        elif self.path == "/remove":
+            if not secrets.compare_digest(form.get("csrf", "").encode(), REAUTH_CSRF.encode()):
+                self._page('<p class=err role=alert>Reload the page and try again.</p>' + STEP1, 403)
+                return
+            email = form.get("email", "").strip()
+            locale = form.get("locale", "").strip()
+            with _start_lock:
+                with _lock:
+                    signing_in = bool(pending)
+                status = read_status()
+                if signing_in:
+                    problem = "A sign-in is in progress; finish it first."
+                elif request_pending() or (status and status["state"] == "running"):
+                    # The sync loop reads the account file; do not pull it out from under a run.
+                    problem = "The sync service is busy; wait for it to finish, then try again."
+                else:
+                    problem = None
+                    try:
+                        remove_account(email, locale)
+                    except (OSError, ValueError):
+                        problem = ("Could not safely remove this account. Reload the account list "
+                                   "and check config permissions.")
+            if problem:
+                self._page(f'<p class=err role=alert>{html.escape(problem)}</p>' + STEP1, 409)
+                return
+            self.send_response(303)  # Post/Redirect/Get: a reload must not repeat the removal
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif self.path in {"/start", "/reauth"}:
             email = (form.get("email") or "").strip()
             locale = (form.get("locale") or "uk").strip()

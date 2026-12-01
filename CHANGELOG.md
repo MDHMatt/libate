@@ -13,6 +13,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-01
+
+### Added
+- `login-web.py`: **Remove** button on every account row (with a confirmation page), for starting an account over cleanly. It deletes the account and its saved sign-in from `AccountsSettings.json`; books already imported and the audiobook files are kept, and Amazon-side devices are not touched. CSRF-guarded, refused while a sign-in is in progress or the sync service is running, and it writes a protected `AccountsSettings.json.bak-*` copy first. Sign-out and removal now share one backup-and-atomic-replace routine.
+
+### Changed
+- `login-web.py`: the accounts table's last column is now headed "Actions".
+
 ## [1.6.0] - 2026-11-30
 
 ### Added
@@ -132,7 +140,8 @@ tagged releases, a static-analysis CI gate, an accessible (WCAG 2.2 AA) web logi
 - Docs: `CLAUDE.md` / `README` corrected — they claimed Libation 13.1.1 (actual 13.7.5) and described only
   the GUI container.
 
-[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/MDHMatt/libate/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/MDHMatt/libate/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/MDHMatt/libate/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/MDHMatt/libate/compare/v1.4.0...v1.5.0
