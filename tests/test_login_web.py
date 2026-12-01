@@ -1,0 +1,298 @@
+"""Behavioural tests for headless/login-web.py and headless/sync-loop.sh.
+
+Stdlib only, no Docker, no Audible: LibationCli is replaced by a tiny fake. What this CANNOT
+cover (and stays a live/manual check): the real LibationCli, the pty browser sign-in flow and a
+real Audible account. Run with:  python -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import runpy
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+HEADLESS = Path(__file__).resolve().parent.parent / "headless"
+DOTNET_EPOCH_TICKS = 621_355_968_000_000_000
+HOUR_TICKS = 3600 * 10_000_000
+
+ACCOUNTS_TABLE = (
+    "│ Account ID │ Locale │ Authenticated │ Scan library │\n"
+    "│ ok@example.com │ uk │ yes │ yes │\n"
+    "│ old@example.com │ uk │ legacy │ yes │\n"
+    "│ fresh@example.com │ uk │ re-login needed │ yes │\n"
+    "│ odd@example.com │ uk │ mystery │ yes │\n"
+)
+
+
+def _fake_libation_cli(root: Path) -> str:
+    """A LibationCli stand-in that prints a fixed accounts table for `list-accounts`."""
+    script = root / "fakecli.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdout.reconfigure(encoding='utf-8')\n"
+        "if sys.argv[1] == 'list-accounts':\n"
+        f"    sys.stdout.write({ACCOUNTS_TABLE!r})\n",
+        encoding="utf-8")
+    if os.name == "nt":
+        launcher = root / "LibationCli.cmd"
+        launcher.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
+    else:
+        launcher = root / "LibationCli"
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+        launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR)
+    return str(launcher)
+
+
+def _make_library_db(path: Path) -> None:
+    now = int(time.time() * 10_000_000) + DOTNET_EPOCH_TICKS
+    con = sqlite3.connect(path)
+    con.executescript(
+        "CREATE TABLE Books (BookId INTEGER PRIMARY KEY, AudibleProductId TEXT, Title TEXT);"
+        "CREATE TABLE DownloadAttemptFailures (DownloadAttemptFailureId INTEGER PRIMARY KEY, "
+        "AudibleProductId TEXT, Account TEXT, Kind INTEGER, ConsecutiveFailures INTEGER, "
+        "LastFailedAtUtcTicks INTEGER, RetryAfterUtcTicks INTEGER, Reason TEXT);")
+    con.execute("INSERT INTO Books VALUES (1,'B000AAAAA1','Dog <b>Training</b> Revolution')")
+    con.execute("INSERT INTO Books VALUES (2,'B000AAAAA2','Second Book')")
+    con.execute("INSERT INTO DownloadAttemptFailures VALUES (1,'B000AAAAA1','a@x.com',0,3,?,?,'not owned')",
+                (now - HOUR_TICKS, now + 48 * HOUR_TICKS))
+    con.execute("INSERT INTO DownloadAttemptFailures VALUES (2,'B000AAAAA2','a@x.com',2,1,?,?,NULL)",
+                (now - HOUR_TICKS, now + 2 * HOUR_TICKS))
+    # Back-off already elapsed: must not be listed.
+    con.execute("INSERT INTO DownloadAttemptFailures VALUES (3,'B000AAAAA3','a@x.com',1,1,?,?,NULL)",
+                (now - 5 * HOUR_TICKS, now - HOUR_TICKS))
+    con.commit()
+    con.close()
+
+
+class LoginWebTest(unittest.TestCase):
+    """Loads a fresh copy of login-web.py per test and serves it on an ephemeral port."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="libate-test-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.cfg = self.root / "cfg"
+        self.cfg.mkdir()
+        self.db = self.root / "LibationContext.db"
+        _make_library_db(self.db)
+        self.accounts = {"Accounts": [
+            {"AccountId": email, "IdentityTokens": {"LocaleName": "uk", "RefreshToken": "secret"}}
+            for email in ("ok@example.com", "old@example.com")]}
+        (self.cfg / "AccountsSettings.json").write_text(json.dumps(self.accounts), encoding="utf-8")
+
+        env = {"LIBATION_CLI": _fake_libation_cli(self.root), "LIBATION_FILES": str(self.cfg),
+               "LIBATION_DB": str(self.db)}
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        saved_modules = {k: sys.modules.get(k) for k in ("pty",)}
+        saved_os = (getattr(os, "fchown", None), getattr(os, "fchmod", None))
+        if os.name == "nt":  # POSIX-only pieces; the code under test never calls them in these tests
+            sys.modules.setdefault("pty", types.ModuleType("pty"))
+            os.fchown = os.fchmod = lambda *a, **k: None
+        saved_run = subprocess.run
+        if os.name == "nt":  # fake CLI emits UTF-8; Windows would decode it as cp1252
+            subprocess.run = lambda *a, **k: saved_run(*a, **{**k, "encoding": "utf-8"})
+
+        def restore() -> None:
+            subprocess.run = saved_run
+            for key, value in saved.items():
+                os.environ.pop(key, None) if value is None else os.environ.__setitem__(key, value)
+            if os.name == "nt":
+                if saved_modules["pty"] is None:
+                    sys.modules.pop("pty", None)
+                os.fchown, os.fchmod = saved_os
+        self.addCleanup(restore)
+
+        self.mod = runpy.run_path(str(HEADLESS / "login-web.py"), run_name="login_web_under_test")
+        self.mod["Handler"].log_message = lambda *args, **kwargs: None  # keep test output readable
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.mod["Handler"])
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.request_file = Path(self.mod["REQUEST_PATH"])
+
+    # -- helpers ---------------------------------------------------------------------
+    def page(self) -> str:
+        return urllib.request.urlopen(self.base + "/", timeout=10).read().decode()
+
+    def csrf(self) -> str:
+        return re.search(r'name="csrf" value="([^"]+)"', self.page()).group(1)
+
+    def post(self, path: str, data: dict[str, str]) -> tuple[int, str]:
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):  # noqa: D102
+                return None
+        request = urllib.request.Request(self.base + path, urllib.parse.urlencode(data).encode(), method="POST")
+        try:
+            response = urllib.request.build_opener(NoRedirect).open(request, timeout=10)
+            return response.status, response.read().decode()
+        except urllib.error.HTTPError as err:
+            with err:
+                return err.code, err.read().decode()
+
+    def row(self, page: str, who: str) -> str:
+        return re.search(rf'<tr><th scope="row">{re.escape(who)}</th>.*?</tr>', page, re.S).group(0)
+
+
+class AccountsTableTest(LoginWebTest):
+    def test_stale_sign_ins_are_flagged_and_can_reauthenticate(self) -> None:
+        page = self.page()
+        for who in ("ok@example.com", "old@example.com", "fresh@example.com"):
+            self.assertIn('action="/reauth-confirm"', self.row(page, who), who)
+        self.assertNotIn("sign in again", self.row(page, "ok@example.com"))
+        self.assertIn('class="no">legacy - sign in again', self.row(page, "old@example.com"))
+        self.assertIn('class="no">re-login needed - sign in again', self.row(page, "fresh@example.com"))
+
+    def test_unknown_status_gets_remove_but_not_reauth(self) -> None:
+        row = self.row(self.page(), "odd@example.com")
+        self.assertIn('action="/remove-confirm"', row)
+        self.assertNotIn('action="/reauth-confirm"', row)
+
+
+class RemoveAccountTest(LoginWebTest):
+    def form(self, email: str = "old@example.com") -> dict[str, str]:
+        return {"csrf": self.csrf(), "email": email, "locale": "uk"}
+
+    def test_remove_deletes_only_that_account_and_writes_a_backup(self) -> None:
+        status, _ = self.post("/remove", self.form())
+        self.assertEqual(status, 303)
+        remaining = json.loads((self.cfg / "AccountsSettings.json").read_text(encoding="utf-8"))["Accounts"]
+        self.assertEqual([a["AccountId"] for a in remaining], ["ok@example.com"])
+        backups = list(self.cfg.glob("AccountsSettings.json.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(len(json.loads(backups[0].read_text(encoding="utf-8"))["Accounts"]), 2)
+
+    def test_remove_needs_the_csrf_token(self) -> None:
+        status, _ = self.post("/remove", {**self.form(), "csrf": "wrong"})
+        self.assertEqual(status, 403)
+        self.assertEqual(len(json.loads((self.cfg / "AccountsSettings.json").read_text())["Accounts"]), 2)
+
+    def test_remove_is_refused_while_a_request_is_queued(self) -> None:
+        self.request_file.write_text("scan\n")
+        status, _ = self.post("/remove", self.form())
+        self.assertEqual(status, 409)
+        self.assertEqual(len(json.loads((self.cfg / "AccountsSettings.json").read_text())["Accounts"]), 2)
+
+    def test_remove_of_an_unknown_account_changes_nothing(self) -> None:
+        status, _ = self.post("/remove", self.form("nobody@example.com"))
+        self.assertEqual(status, 409)
+        self.assertEqual(len(json.loads((self.cfg / "AccountsSettings.json").read_text())["Accounts"]), 2)
+
+
+class RefusedTitlesTest(LoginWebTest):
+    def test_panel_lists_live_refusals_soonest_first_and_hides_expired(self) -> None:
+        page = self.page()
+        self.assertIn("Titles Audible refused", page)
+        self.assertIn("B000AAAAA1", page)
+        self.assertIn("B000AAAAA2", page)
+        self.assertNotIn("B000AAAAA3", page)
+        self.assertLess(page.index("B000AAAAA2"), page.index("B000AAAAA1"))
+        self.assertIn("Audible denied a download licence (not owned)", page)
+        self.assertIn("Possible Audible outage or throttling", page)
+
+    def test_titles_are_html_escaped(self) -> None:
+        page = self.page()
+        self.assertIn("Dog &lt;b&gt;Training&lt;/b&gt; Revolution", page)
+        self.assertNotIn("<b>Training</b>", page)
+
+    def test_missing_database_still_renders(self) -> None:
+        self.db.unlink()
+        self.assertIn("None waiting", self.page())
+
+    def test_retry_queues_exactly_retry_asin(self) -> None:
+        status, _ = self.post("/retry", {"asin": "B000AAAAA1", "csrf": self.csrf()})
+        self.assertEqual(status, 303)
+        self.assertEqual(self.request_file.read_text(), "retry:B000AAAAA1\n")
+
+    def test_retry_rejects_bad_csrf_unlisted_and_malformed_ids(self) -> None:
+        token = self.csrf()
+        for data, expected in (
+            ({"asin": "B000AAAAA1", "csrf": "wrong"}, 403),
+            ({"asin": "B000AAAAA3", "csrf": token}, 409),  # back-off already elapsed
+            ({"asin": "x; rm -rf /", "csrf": token}, 409),
+        ):
+            status, _ = self.post("/retry", data)
+            self.assertEqual(status, expected, data)
+            self.assertFalse(self.request_file.exists(), data)
+
+    def test_retry_cooldown_and_one_request_at_a_time(self) -> None:
+        token = self.csrf()
+        self.assertEqual(self.post("/retry", {"asin": "B000AAAAA1", "csrf": token})[0], 303)
+        status, body = self.post("/retry", {"asin": "B000AAAAA2", "csrf": token})
+        self.assertEqual(status, 409)
+        self.assertIn("already waiting", body)
+        self.request_file.unlink()
+        status, body = self.post("/retry", {"asin": "B000AAAAA1", "csrf": token})
+        self.assertEqual(status, 409)
+        self.assertIn("retried recently", body)
+        self.assertEqual(self.post("/retry", {"asin": "B000AAAAA2", "csrf": token})[0], 303)
+
+
+@unittest.skipUnless(shutil.which("bash") and os.name != "nt", "needs a POSIX bash")
+class SyncLoopTest(unittest.TestCase):
+    """Runs the real sync-loop.sh with a fake LibationCli on PATH and records its arguments."""
+
+    def run_loop(self, requests: list[str]) -> list[str]:
+        root = Path(tempfile.mkdtemp(prefix="libate-loop-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        (root / "bin").mkdir()
+        (root / "cfg").mkdir()
+        (root / "internal").mkdir()
+        log = root / "calls.log"
+        cli = root / "bin" / "LibationCli"
+        cli.write_text(f'#!/bin/bash\necho "$*" >> "{log}"\n')
+        cli.chmod(0o755)
+        env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "SYNC_INTERVAL": "60",
+               "LIBATION_CONFIG_DIR": str(root / "cfg"), "LIBATION_CONFIG_INTERNAL": str(root / "internal")}
+        loop = subprocess.Popen(["bash", str(HEADLESS / "sync-loop.sh")], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(loop.kill)
+        self.wait_for(log, lambda text: "liberate" in text)  # initial cycle done
+        for request in requests:
+            before = log.read_text().count("\n")
+            (root / "cfg" / ".sync-request").write_text(request + "\n")
+            self.wait_for(log, lambda text, n=before: text.count("\n") > n, settle=1.5)
+        loop.kill()
+        return log.read_text().splitlines()
+
+    @staticmethod
+    def wait_for(log: Path, condition, settle: float = 0.0) -> None:
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if log.exists() and condition(log.read_text()):
+                time.sleep(settle)
+                return
+            time.sleep(0.2)
+        raise AssertionError("sync loop did not act in time")
+
+    def test_retry_runs_liberate_for_one_asin_without_scanning(self) -> None:
+        calls = self.run_loop(["retry:B000AAAAA1"])
+        tail = calls[calls.index("liberate") + 1:]  # after the initial full cycle
+        self.assertIn("liberate B000AAAAA1", tail)
+        self.assertNotIn("scan", tail)
+
+    def test_malformed_retry_is_never_passed_to_the_cli(self) -> None:
+        calls = self.run_loop(["retry:b000;rm -rf"])
+        self.assertFalse([c for c in calls if "rm" in c or "b000" in c], calls)
+
+    def test_force_runs_liberate_force(self) -> None:
+        self.assertIn("liberate --force", self.run_loop(["force"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
