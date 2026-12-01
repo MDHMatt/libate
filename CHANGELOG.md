@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `tools/a11y/`: the fixture server and axe-core runner used to scan the web helper's page for accessibility (desktop and phone, light and dark), with a README. Manual tooling, not run by CI.
 - `tests/test_login_web.py`, run by `checks.yml`: behavioural tests (stdlib `unittest`, no Docker or Audible) for the web helper's accounts table, Remove, refused-titles panel and per-title retry, plus the real `sync-loop.sh` against a fake `LibationCli`. The accessibility scan of the 1.8.0 page (axe-core, desktop and phone, light and dark) found no violations.
 
 ## [1.8.0] - 2026-12-01
