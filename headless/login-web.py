@@ -57,6 +57,9 @@ pending: dict[str, dict] = {}
 _lock = threading.Lock()
 _start_lock = threading.Lock()
 REAUTH_CSRF = secrets.token_urlsafe(32)
+# `list-accounts` Authenticated values besides yes/no: an obsolete (legacy) Audible device
+# registration, or one Libation has marked for a fresh sign-in. Both need Re-authenticate.
+STALE_SIGNIN = frozenset({"legacy", "re-login needed"})
 
 
 # --- Library actions: ask the sync loop to scan / liberate -------------------------
@@ -448,6 +451,10 @@ def accounts_table() -> str:
             if col in {"authenticated", "scan library"} and low in {"yes", "no"}:
                 cls = "yes" if low == "yes" else "no"
                 out.append(f'<td class="{cls}">{html.escape(cell)}</td>')
+            elif col == "authenticated" and low in STALE_SIGNIN:
+                # Libation's own wording for an obsolete Audible registration (it makes
+                # Audible refuse licences); flag it like an unauthenticated account.
+                out.append(f'<td class="no">{html.escape(cell)} - sign in again</td>')
             elif col == "pending" and cell.isdigit() and int(cell) > 0:
                 out.append(f'<td class="no">{html.escape(cell)}</td>')
             elif col == "downloaded" and cell.isdigit() and int(cell) > 0:
@@ -458,7 +465,7 @@ def accounts_table() -> str:
         locale = account_fields.get("locale", "")
         authenticated = account_fields.get("authenticated", "").lower()
         cell = []
-        if email and locale and authenticated in {"yes", "no"}:
+        if email and locale and authenticated in {"yes", "no"} | STALE_SIGNIN:
             cell.append(
                 '<form class=inline method="post" action="/reauth-confirm">'
                 f'<input type="hidden" name="email" value="{html.escape(email)}">'
