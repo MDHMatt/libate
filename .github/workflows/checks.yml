@@ -40,8 +40,15 @@ jobs:
       - name: ruff + py_compile (login helper)
         run: |
           python3 -m pip install --quiet ruff==0.15.9
-          python3 -m ruff check headless/login-web.py
+          python3 -m ruff check headless/login-web.py tests
           python3 -m py_compile headless/login-web.py
+
+      # Behavioural tests: the real login-web.py and sync-loop.sh against a fake LibationCli
+      # and a SQLite file shaped like Libation's. Uses the runner's default python3 (stdlib
+      # only, so no version is pinned here). Still NOT covered: the real LibationCli, the pty
+      # browser sign-in and a real Audible account - those stay live/manual checks.
+      - name: unit tests (login helper + sync loop)
+        run: python3 -m unittest discover -s tests -v
 
       - name: hadolint (both Dockerfiles; reads .hadolint.yaml)
         run: |
