@@ -1,13 +1,17 @@
-# Static-analysis gate: lints and syntax-checks everything this repo actually
-# ships, on every push and PR, with no manual step. Two past self-inflicted
-# breakages (an invalid `workflows:` permission scope and a column-0 heredoc that
-# silently disabled a workflow) are exactly what actionlint catches.
+# Static-analysis and behaviour gate: lints and tests everything this repo actually ships, on
+# every push and PR, with no manual step. Two past self-inflicted breakages (an invalid
+# `workflows:` permission scope and a column-0 heredoc that silently disabled a workflow) are
+# exactly what actionlint catches.
 #
-# What this gate CANNOT run, and must stay a manual/live check: a real container
-# smoke test - LibationCli, the KasmVNC desktop, and the pty-driven browser-login
-# flow all need a live container, a browser and real Audible credentials.
+# What this gate CANNOT run, and must stay a manual/live check: a real container smoke test -
+# LibationCli, the KasmVNC desktop, and the pty-driven browser-login flow all need a live
+# container, a browser and real Audible credentials. The a11y job is an automated axe-core scan
+# of a fixture page; it does not replace a keyboard or screen-reader pass.
 #
-# Tool versions are pinned and were checked current at source on 2026-09-20.
+# Version pins were checked current at source on 2026-12-02: actionlint 1.7.12, hadolint 2.15.1,
+# ruff 0.17.6 (PyPI), axe-core 4.14.1 (npm). Python and Node support calendars: endoflife.date,
+# same day. Dependabot cannot see any of these pins (see .github/dependabot.yml): re-check them by
+# hand whenever this file is touched.
 name: checks
 
 on:
@@ -37,18 +41,14 @@ jobs:
       - name: shellcheck (shipped shell scripts)
         run: shellcheck headless/sync-loop.sh configs/autostart
 
-      - name: ruff + py_compile (login helper)
+      - name: ruff + py_compile (login helper, tests, a11y fixture)
         run: |
-          python3 -m pip install --quiet ruff==0.15.9
-          python3 -m ruff check headless/login-web.py tests
-          python3 -m py_compile headless/login-web.py
+          python3 -m pip install --quiet ruff==0.17.6
+          python3 -m ruff check headless/login-web.py tests tools
+          python3 -m py_compile headless/login-web.py tools/a11y/serve-fixture.py
 
-      # Behavioural tests: the real login-web.py and sync-loop.sh against a fake LibationCli
-      # and a SQLite file shaped like Libation's. Uses the runner's default python3 (stdlib
-      # only, so no version is pinned here). Still NOT covered: the real LibationCli, the pty
-      # browser sign-in and a real Audible account - those stay live/manual checks.
-      - name: unit tests (login helper + sync loop)
-        run: python3 -m unittest discover -s tests -v
+      - name: node syntax check (a11y runner)
+        run: node --check tools/a11y/axe-cdp.mjs
 
       - name: hadolint (both Dockerfiles; reads .hadolint.yaml)
         run: |
@@ -65,3 +65,52 @@ jobs:
           for f in configs/appsettings.json configs/Settings.json renovate.json; do
             python3 -c "import json,sys; json.load(open(sys.argv[1])); print('ok', sys.argv[1])" "$f"
           done
+
+  # Behavioural tests: the real login-web.py and sync-loop.sh against a fake LibationCli and a
+  # SQLite file shaped like Libation's (stdlib only). Still NOT covered: the real LibationCli, the
+  # pty browser sign-in and a real Audible account - those stay live/manual checks.
+  #
+  # Why these Pythons: 3.11 is the lowest version still in security support (3.10 reached EOL
+  # 2026-10-01) and matches ruff's target-version; 3.12 is what the headless image really runs
+  # (its Ubuntu 24.04 base ships python3 3.12); 3.14 is the newest, to catch deprecations early.
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: unit tests (login helper + sync loop)
+        run: python3 -m unittest discover -s tests -v
+
+  # Accessibility (standing rule 9): axe-core over the real page served with fixture data, at
+  # desktop and phone width, light and dark, including the AAA 7:1 contrast rule and a no-
+  # horizontal-scroll check. Fails the build on any violation. The Node here must be 22+
+  # (the runner uses its built-in WebSocket); 24 is the current LTS (endoflife.date, 2026-12-02).
+  a11y:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: install axe-core (pinned)
+        run: npm install --prefix "${RUNNER_TEMP}/axe" axe-core@4.14.1 --no-audit --no-fund
+      - name: serve the page with fixture data and a headless Chrome
+        run: |
+          python3 tools/a11y/serve-fixture.py > "${RUNNER_TEMP}/fixture.log" 2>&1 &
+          google-chrome --headless=new --no-sandbox --disable-gpu --remote-debugging-port=9333 \
+            --user-data-dir="${RUNNER_TEMP}/chrome-profile" about:blank > "${RUNNER_TEMP}/chrome.log" 2>&1 &
+          curl --fail --silent --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:18096/
+      - name: axe scan (desktop + phone, light + dark, AA + AAA contrast)
+        run: node tools/a11y/axe-cdp.mjs "${RUNNER_TEMP}/axe/node_modules/axe-core/axe.min.js" http://127.0.0.1:18096/ 9333
+      - name: show server and browser logs on failure
+        if: failure()
+        run: tail -n 40 "${RUNNER_TEMP}/fixture.log" "${RUNNER_TEMP}/chrome.log" || true

@@ -14,8 +14,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- `tools/a11y/`: the fixture server and axe-core runner used to scan the web helper's page for accessibility (desktop and phone, light and dark), with a README. The runner now also checks AAA (7:1) text contrast and page reflow, and exits non-zero on any violation.
-- `tests/test_login_web.py`, run by `checks.yml`: behavioural tests (stdlib `unittest`, no Docker or Audible) for the web helper's accounts table, Remove, refused-titles panel and per-title retry, plus the real `sync-loop.sh` against a fake `LibationCli`. The accessibility scan of the 1.8.0 page (axe-core, desktop and phone, light and dark) found no violations.
+- `checks.yml`: an **`a11y` job** that serves the real login page with fixture data and runs axe-core (4.14.1) over it at desktop and phone width, light and dark, including the AAA 7:1 contrast rule and a no-horizontal-scroll check. Any violation fails the build.
+- `checks.yml`: the unit tests now run as a **Python matrix** (3.11, 3.12, 3.14): the lowest version still in security support (3.10 reached EOL 2026-10-01), the version the headless image actually ships (Ubuntu 24.04's `python3`), and the newest.
+
+### Changed
+- GUI `Dockerfile`: the `lsiobase/kasmvnc:debianbookworm` base is now **pinned by digest** (same image as the tag today), so Dependabot can propose bumps. Research recorded in the file: LinuxServer has not rebuilt this base since 2025-07-12 and offers no Debian 13 variant, so the GUI image stays on a frozen Debian 12 (supported to 2028-06-30).
+- `checks.yml`: ruff 0.15.9 -> 0.17.6 (no new findings); lint now also covers `tools/` and `node --check`s the a11y runner.
+- `.github/dependabot.yml`: lists the version pins Dependabot cannot see.
+
+### Fixed
+- Tests no longer leave the sync loop (or its `sleep`) running after a test ends.
 
 ## [1.9.0] - 2026-12-02
 
