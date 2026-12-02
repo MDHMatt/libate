@@ -20,6 +20,7 @@ import threading
 import time
 import types
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -242,27 +243,104 @@ class RefusedTitlesTest(LoginWebTest):
         self.assertIn("retried recently", body)
         self.assertEqual(self.post("/retry", {"asin": "B000AAAAA2", "csrf": token})[0], 303)
 
+    def test_time_until_retry_is_shown_in_words(self) -> None:
+        page = self.page()
+        self.assertIn("in 2 hours", page)  # B000AAAAA2, backed off for 2 h
+        self.assertIn("in 2 days", page)  # B000AAAAA1, backed off for 48 h
+
+
+class LastOutputTest(LoginWebTest):
+    """The page shows the tail of the last run, treating the file as untrusted text."""
+
+    def set_status(self, state: str = "idle") -> None:
+        Path(self.mod["STATUS_PATH"]).write_text(f"{state}|full|2026-12-02 10:00:00|ok\n", encoding="utf-8")
+
+    def test_output_is_shown_escaped_and_stripped_of_terminal_codes(self) -> None:
+        self.set_status()
+        Path(self.mod["LAST_OUTPUT_PATH"]).write_bytes(
+            b"Pacing: at most 5 new books per run\r\n\x1b[2K\x1b[31mDownloaded <script>alert(1)</script>\x1b[0m\x07\n")
+        page = self.page()
+        self.assertIn("Output from the last run", page)
+        self.assertIn("Pacing: at most 5 new books per run", page)
+        self.assertIn("Downloaded &lt;script&gt;alert(1)&lt;/script&gt;", page)
+        self.assertNotIn("<script>alert", page)
+        for junk in ("\x1b", "\x07", "[31m", "[2K"):
+            self.assertNotIn(junk, page)
+
+    def test_missing_output_falls_back_to_a_pointer_to_the_log(self) -> None:
+        self.set_status()
+        page = self.page()
+        self.assertNotIn("Output from the last run", page)
+        self.assertIn("No output captured yet", page)
+
+    def test_oversized_output_is_capped(self) -> None:
+        self.set_status()
+        Path(self.mod["LAST_OUTPUT_PATH"]).write_text("x" * 50_000 + "END", encoding="utf-8")
+        page = self.page()
+        self.assertLess(len(page), 40_000)
+        self.assertNotIn("END", page)  # only the first LAST_OUTPUT_MAX bytes are read
+
+
+class DatabaseHandlesTest(LoginWebTest):
+    """Both read-only database helpers release their connection, even when the query fails."""
+
+    def spy_connections(self) -> list[dict]:
+        sqlite3_module = self.mod["sqlite3"]
+        real_connect = sqlite3_module.connect
+        seen: list[dict] = []
+
+        class Spy:
+            def __init__(self, con) -> None:
+                self.con, self.closed = con, False
+
+            def execute(self, *args):
+                return self.con.execute(*args)
+
+            def close(self) -> None:
+                self.closed = True
+                self.con.close()
+
+        def connect(*args, **kwargs):
+            spy = Spy(real_connect(*args, **kwargs))
+            seen.append(spy)
+            return spy
+
+        patcher = unittest.mock.patch.object(sqlite3_module, "connect", connect)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+    def test_connections_are_closed_on_success_and_on_error(self) -> None:
+        seen = self.spy_connections()
+        self.assertTrue(self.mod["refused_titles"]())  # success path: the fixture has failures
+        self.assertEqual(self.mod["book_counts"](), {})  # error path: no LibraryBooks table
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(spy.closed for spy in seen))
+
 
 @unittest.skipUnless(shutil.which("bash") and os.name != "nt", "needs a POSIX bash")
 class SyncLoopTest(unittest.TestCase):
     """Runs the real sync-loop.sh with a fake LibationCli on PATH and records its arguments."""
 
-    def run_loop(self, requests: list[str]) -> list[str]:
-        root = Path(tempfile.mkdtemp(prefix="libate-loop-"))
+    def run_loop(self, requests: list[str], extra_env: dict[str, str] | None = None) -> list[str]:
+        root = self.root = Path(tempfile.mkdtemp(prefix="libate-loop-"))
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         (root / "bin").mkdir()
         (root / "cfg").mkdir()
         (root / "internal").mkdir()
         log = root / "calls.log"
         cli = root / "bin" / "LibationCli"
-        cli.write_text(f'#!/bin/bash\necho "$*" >> "{log}"\n')
+        # Records its arguments, prints a line (what the page shows), and can be told to fail.
+        cli.write_text(f'#!/bin/bash\necho "$*" >> "{log}"\necho "fake LibationCli ran: $*"\n'
+                       '[ "${FAKE_FAIL:-}" = "$1" ] && exit 3\nexit 0\n')
         cli.chmod(0o755)
         env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "SYNC_INTERVAL": "60",
-               "LIBATION_CONFIG_DIR": str(root / "cfg"), "LIBATION_CONFIG_INTERNAL": str(root / "internal")}
+               "LIBATION_CONFIG_DIR": str(root / "cfg"), "LIBATION_CONFIG_INTERNAL": str(root / "internal"),
+               **(extra_env or {})}
         loop = subprocess.Popen(["bash", str(HEADLESS / "sync-loop.sh")], env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(loop.kill)
-        self.wait_for(log, lambda text: "liberate" in text)  # initial cycle done
+        self.wait_for(log, lambda text: "liberate" in text, settle=1.0)  # initial cycle done and published
         for request in requests:
             before = log.read_text().count("\n")
             (root / "cfg" / ".sync-request").write_text(request + "\n")
@@ -292,6 +370,44 @@ class SyncLoopTest(unittest.TestCase):
 
     def test_force_runs_liberate_force(self) -> None:
         self.assertIn("liberate --force", self.run_loop(["force"]))
+
+    def wait_for_text(self, name: str, needle: str) -> str:
+        """Wait until a file the loop publishes in cfg/ contains `needle`; return its text."""
+        path = self.root / "cfg" / name
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if path.exists() and needle in path.read_text():
+                return path.read_text()
+            time.sleep(0.2)
+        raise AssertionError(f"{name} never contained {needle!r}")
+
+    def test_last_output_is_published_for_the_page(self) -> None:
+        self.run_loop([])
+        text = self.wait_for_text(".sync-last-output", "fake LibationCli ran: liberate")
+        self.assertIn("fake LibationCli ran: scan", text)
+        self.assertNotIn("Pacing", text)  # no cap configured
+
+    def test_a_failing_liberate_is_reported_as_failed_not_hidden_by_tee(self) -> None:
+        self.run_loop([], {"FAKE_FAIL": "liberate"})
+        status = self.wait_for_text(".sync-status", "|failed")
+        self.assertTrue(status.startswith("idle|full|"), status)
+
+    def test_limit_books_paces_bulk_runs(self) -> None:
+        calls = self.run_loop(["force"], {"LIBERATE_LIMIT_BOOKS": "7"})
+        self.assertIn("liberate --limit-books 7", calls)  # the initial full cycle
+        self.assertIn("liberate --force --limit-books 7", calls)
+        self.assertIn("Pacing: at most 7 new books per run",
+                      self.wait_for_text(".sync-last-output", "Pacing"))
+
+    def test_limit_books_is_not_added_to_a_single_title_retry(self) -> None:
+        calls = self.run_loop(["retry:B000AAAAA1"], {"LIBERATE_LIMIT_BOOKS": "7"})
+        self.assertIn("liberate B000AAAAA1", calls)  # exactly, with no cap added
+
+    def test_an_invalid_limit_is_ignored_and_never_reaches_the_cli(self) -> None:
+        for value in ("0", "7;pwned", "-3", "12345", "abc"):
+            with self.subTest(value=value):
+                calls = self.run_loop([], {"LIBERATE_LIMIT_BOOKS": value})
+                self.assertFalse([c for c in calls if "limit" in c or "pwned" in c], calls)
 
 
 if __name__ == "__main__":

@@ -14,8 +14,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- `tools/a11y/`: the fixture server and axe-core runner used to scan the web helper's page for accessibility (desktop and phone, light and dark), with a README. Manual tooling, not run by CI.
+- `tools/a11y/`: the fixture server and axe-core runner used to scan the web helper's page for accessibility (desktop and phone, light and dark), with a README. The runner now also checks AAA (7:1) text contrast and page reflow, and exits non-zero on any violation.
 - `tests/test_login_web.py`, run by `checks.yml`: behavioural tests (stdlib `unittest`, no Docker or Audible) for the web helper's accounts table, Remove, refused-titles panel and per-title retry, plus the real `sync-loop.sh` against a fake `LibationCli`. The accessibility scan of the 1.8.0 page (axe-core, desktop and phone, light and dark) found no violations.
+
+## [1.9.0] - 2026-12-02
+
+### Added
+- `login-web.py`: **Output from the last run**, an expandable panel under Library actions showing the tail of what LibationCli printed in the last cycle, so you no longer need the container log to see what a sync did. The file is treated as untrusted text: HTML-escaped, terminal control codes stripped, capped at 8 KiB.
+- `login-web.py`: the refused-titles table now says how long until each automatic retry ("in 2 hours", "in 2 days") beside the date.
+- `sync-loop.sh`: optional `LIBERATE_LIMIT_BOOKS` (1-9999) adds LibationCli's `--limit-books N` to bulk liberate runs (scheduled, Download pending books, Retry refused books), to pace a large backlog and avoid Audible throttling. Off by default; an invalid value is ignored with a warning; never applied to a single-title Retry now. The cap in force is noted at the top of the last-run output.
+- `sync-loop.sh`: each cycle's output tail is published atomically to `/config/.sync-last-output`. A failing `LibationCli` is still reported as `failed` (tests cover this).
+
+### Changed
+- `login-web.py`: text, link, button and status colours raised from AA to AAA contrast (7:1 or better) in light and dark, backgrounds made explicit, and a visible 3px focus ring added. The one contrast check axe could not decide in 1.8.0 (dark mode, 390px) now resolves and passes.
+
+### Fixed
+- `login-web.py`: the database reads behind the accounts table and the refused-titles panel release their SQLite connection on every path, including when a query fails (previously only on success).
 
 ## [1.8.0] - 2026-12-01
 
@@ -156,7 +170,8 @@ tagged releases, a static-analysis CI gate, an accessible (WCAG 2.2 AA) web logi
 - Docs: `CLAUDE.md` / `README` corrected — they claimed Libation 13.1.1 (actual 13.7.5) and described only
   the GUI container.
 
-[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/MDHMatt/libate/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/MDHMatt/libate/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/MDHMatt/libate/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/MDHMatt/libate/compare/v1.6.0...v1.7.0

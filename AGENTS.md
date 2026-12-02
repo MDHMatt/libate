@@ -26,7 +26,11 @@ users.
   Audible account, liberates new books, then runs `/hooks/post-sync.sh` if one is mounted (downstream
   integrations — AudioBookRequest reconcile, Audiobookshelf scan — live in the hook, OUTSIDE the image, so
   the deploying stack evolves them via GitOps without an image rebuild). `SYNC_INTERVAL` controls the sleep
-  (`-1` = single cycle then exit).
+  (`-1` = single cycle then exit). `LIBERATE_LIMIT_BOOKS` (optional, 1-9999, validated in bash) adds
+  LibationCli's `--limit-books N` to bulk liberate runs (not to a single-title retry). Each cycle's
+  output tail is published atomically to `/config/.sync-last-output` (via `run_logged`, which keeps the
+  CLI's own exit status past `tee`); the page reads it as untrusted text (escaped, ANSI/control
+  characters stripped, 8 KiB cap).
 - `headless/login-web.py` — a stdlib-only web helper to add Audible accounts from a browser. It drives
   `LibationCli login-external` under a pty (the PKCE verifier must stay alive across the two POSTs) and
   writes to the persistent `/config` via `--libationFiles`. **Security contract: it binds `0.0.0.0:8099`
@@ -94,9 +98,12 @@ line in **`Dockerfile`** (near the top, before `FROM`).
   package feeds, not OS/language support calendars (the GUI's `debianbookworm` = Debian 12 is a rolling tag;
   digest-pin it for Dependabot to bump it).
 - **Accessibility (Rule 9):** the web login helper (`login-web.py`) ships HTML, so **WCAG 2.2 AA is
-  non-negotiable, AAA the target**. It is currently AA-clean (document language, labelled form with
-  `autocomplete`, captioned accounts table with header scopes, AA-contrast text/borders in both themes).
-  Keep it so, and re-check with axe when changing the emitted markup.
+  non-negotiable, AAA the target**. It is currently AA-clean, with 7:1 (AAA) text contrast in both
+  themes, a visible focus ring, document language, labelled form with `autocomplete`, captioned
+  accounts table with header scopes. `tools/a11y/` scans the real page with axe-core (desktop and
+  phone, light and dark, including the enhanced-contrast rule) and fails on any violation. Keep it so
+  when changing the emitted markup. A scan is automated only; keyboard and screen-reader passes are
+  manual.
 
 ## Conventions
 

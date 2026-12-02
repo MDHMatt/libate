@@ -18,18 +18,52 @@
 #   force    -> liberate --force + hook (also retry titles Audible recently refused)
 #   retry:<ASIN> -> liberate <ASIN> + hook (one named title; no scan, Libation clears its back-off)
 # Anything else (or no request) is the normal full cycle. Progress is published to a
-# status file the web page reads: state|mode|timestamp|result.
+# status file the web page reads: state|mode|timestamp|result. The tail of the cycle's
+# LibationCli output goes to a second file (.sync-last-output) for the page to show.
+#
+# LIBERATE_LIMIT_BOOKS (optional, 1-9999): pace Audible by downloading at most this many new
+# books per liberate run (LibationCli's own `--limit-books`; the rest wait for the next run).
+# Unset or invalid = no cap, exactly as before. Not applied to a single-title retry.
 set -u
 
 INTERVAL="${SYNC_INTERVAL:-6h}"
 CONFIG_DIR="${LIBATION_CONFIG_DIR:-/config}"
 REQUEST_FILE="${LIBATION_REQUEST_FILE:-${CONFIG_DIR}/.sync-request}"
 STATUS_FILE="${LIBATION_STATUS_FILE:-${CONFIG_DIR}/.sync-status}"
+OUTPUT_FILE="${LIBATION_LAST_OUTPUT_FILE:-${CONFIG_DIR}/.sync-last-output}"
+
+LIMIT_BOOKS=
+if [ -n "${LIBERATE_LIMIT_BOOKS:-}" ]; then
+  if [[ "${LIBERATE_LIMIT_BOOKS}" =~ ^[1-9][0-9]{0,3}$ ]]; then
+    LIMIT_BOOKS="${LIBERATE_LIMIT_BOOKS}"
+  else
+    echo "[libation-sync] WARN: ignoring invalid LIBERATE_LIMIT_BOOKS (want a whole number 1-9999)"
+  fi
+fi
 
 # write_status <state> <mode> <result>; atomic so the page never reads a torn line.
 write_status() {
   printf '%s|%s|%s|%s\n' "$1" "$2" "$(date '+%Y-%m-%d %H:%M:%S')" "$3" > "${STATUS_FILE}.tmp" 2>/dev/null \
     && mv -f "${STATUS_FILE}.tmp" "${STATUS_FILE}" 2>/dev/null || true
+}
+
+# One scratch file per container; emptied at the start of every cycle. If mktemp fails the
+# output simply is not kept (tee appends to /dev/null) - the container log is unaffected.
+RUN_LOG="$(mktemp 2>/dev/null || echo /dev/null)"
+
+# run_logged <command...>: run it, send its output to the container log AND keep a copy for
+# the page. Returns the command's own exit status (not tee's).
+run_logged() {
+  "$@" 2>&1 | tee -a "${RUN_LOG}"
+  return "${PIPESTATUS[0]}"
+}
+
+# publish_output <note>: keep the last ~60 lines (6 KB) of the cycle for the page, atomically.
+publish_output() {
+  {
+    [ -n "$1" ] && printf '%s\n' "$1"
+    tail -c 6000 "${RUN_LOG}" | tail -n 60
+  } > "${OUTPUT_FILE}.tmp" 2>/dev/null && mv -f "${OUTPUT_FILE}.tmp" "${OUTPUT_FILE}" 2>/dev/null || true
 }
 
 echo "[libation-sync] starting; interval=${INTERVAL}; accounts configured: $(LibationCli export --help >/dev/null 2>&1 && echo cli-ok)"
@@ -54,12 +88,14 @@ while :; do
 
   write_status running "${MODE}" ok
   RESULT=ok
+  : > "${RUN_LOG}" 2>/dev/null || true
+  PACING_NOTE=
 
   # A single-title retry skips the scan: naming an ASIN attempts it regardless, and one
   # fewer Audible round trip is the point of retrying just one.
   if [ "${MODE}" != "liberate" ] && [ "${MODE}" != "retry" ]; then
     echo "[libation-sync] $(date -Is) scan starting (all accounts)"
-    LibationCli scan || { echo "[libation-sync] WARN: scan failed (rc=$?)"; RESULT=failed; }
+    run_logged LibationCli scan || { echo "[libation-sync] WARN: scan failed (rc=$?)"; RESULT=failed; }
   fi
 
   if [ "${MODE}" != "scan" ]; then
@@ -70,7 +106,12 @@ while :; do
     [ "${MODE}" = "force" ] && LIBERATE_ARGS=(--force)
     # retry: ASIN was validated as 10 uppercase letters/digits when the request was read.
     [ "${MODE}" = "retry" ] && LIBERATE_ARGS=("${ASIN}")
-    LibationCli liberate "${LIBERATE_ARGS[@]}" || { echo "[libation-sync] WARN: liberate failed (rc=$?)"; RESULT=failed; }
+    # Optional pacing cap for bulk runs; a one-title retry is already as small as it gets.
+    if [ -n "${LIMIT_BOOKS}" ] && [ "${MODE}" != "retry" ]; then
+      LIBERATE_ARGS+=(--limit-books "${LIMIT_BOOKS}")
+      PACING_NOTE="Pacing: at most ${LIMIT_BOOKS} new books per run (LIBERATE_LIMIT_BOOKS); the rest wait for the next run."
+    fi
+    run_logged LibationCli liberate "${LIBERATE_ARGS[@]}" || { echo "[libation-sync] WARN: liberate failed (rc=$?)"; RESULT=failed; }
 
     if [ -x /hooks/post-sync.sh ]; then
       echo "[libation-sync] $(date -Is) running post-sync hook"
@@ -81,6 +122,7 @@ while :; do
     fi
   fi
 
+  publish_output "${PACING_NOTE}"
   write_status idle "${MODE}" "${RESULT}"
 
   [ "${INTERVAL}" = "-1" ] && { echo "[libation-sync] single-run mode, exiting"; break; }
