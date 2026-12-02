@@ -1,9 +1,16 @@
+# What Dependabot CANNOT see (so a human re-checks them at source, and records the date, whenever
+# the file that holds them is touched):
+#   - tool versions in .github/workflows/checks.yml: actionlint, hadolint, ruff, axe-core (npm,
+#     installed by a `run:` step), and the Python matrix / Node version it tests with;
+#   - language and OS support calendars (Python, Node, Debian 12 - EOL 2028-06-30). Dependabot
+#     watches package feeds, never end-of-life dates;
+#   - the Libation version, which the daily check-libation-updates workflow and Renovate own.
 version: 2
 
 updates:
   # Docker base images in the Dockerfiles (the GUI kasmvnc base + the headless
-  # Libation base). NB: a bare rolling tag like `debianbookworm` has nothing for
-  # Dependabot to bump - digest-pin it for that to work.
+  # Libation base). The GUI base is digest-pinned (tag@sha256), which is what lets
+  # Dependabot bump it - a bare rolling tag like `debianbookworm` has nothing to bump.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

@@ -9,7 +9,12 @@
 # renovate: datasource=github-releases depName=rmcrackan/Libation extractVersion=^v?(?<version>.*)$
 ARG LIBATION_VERSION=14.2.5
 
-FROM lsiobase/kasmvnc:debianbookworm
+# Base pinned by digest (checked 2026-12-02) so a bump is a reviewable PR, not a silent re-pull.
+# LinuxServer's kasmvnc base has had no build since 2025-07-12 and has no Debian 13 (trixie)
+# variant - newest Debian tag is `debianbookworm` on both Docker Hub and ghcr.io (same digest).
+# Debian 12 is supported to 2028-06-30 (endoflife.date). Moving to Debian 13 would mean a different
+# base image family, which is an architecture change: ask the operator first (see AGENTS.md).
+FROM lsiobase/kasmvnc:debianbookworm@sha256:c6129530811450448ab760064b27e111fb3351fc3222af652f605a48eb518ed7
 
 ARG LIBATION_VERSION
 ARG TARGETARCH

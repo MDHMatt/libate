@@ -11,6 +11,7 @@ import os
 import re
 import runpy
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -337,15 +338,22 @@ class SyncLoopTest(unittest.TestCase):
         env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "SYNC_INTERVAL": "60",
                "LIBATION_CONFIG_DIR": str(root / "cfg"), "LIBATION_CONFIG_INTERNAL": str(root / "internal"),
                **(extra_env or {})}
-        loop = subprocess.Popen(["bash", str(HEADLESS / "sync-loop.sh")], env=env,
+        # Own process group, so stopping the loop also stops its `sleep` child; and wait() so
+        # nothing is left running (or warned about) when the test ends.
+        loop = subprocess.Popen(["bash", str(HEADLESS / "sync-loop.sh")], env=env, start_new_session=True,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(loop.kill)
+
+        def stop_loop() -> None:
+            if loop.poll() is None:
+                os.killpg(loop.pid, signal.SIGKILL)
+            loop.wait()
+        self.addCleanup(stop_loop)
         self.wait_for(log, lambda text: "liberate" in text, settle=1.0)  # initial cycle done and published
         for request in requests:
             before = log.read_text().count("\n")
             (root / "cfg" / ".sync-request").write_text(request + "\n")
             self.wait_for(log, lambda text, n=before: text.count("\n") > n, settle=1.5)
-        loop.kill()
+        stop_loop()
         return log.read_text().splitlines()
 
     @staticmethod
