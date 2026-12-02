@@ -34,6 +34,7 @@ import subprocess
 import threading
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
@@ -70,6 +71,13 @@ STALE_SIGNIN = frozenset({"legacy", "re-login needed"})
 # seconds, runs it, and reports progress through a status file this page reads back.
 REQUEST_PATH = os.environ.get("LIBATION_REQUEST_FILE", str(Path(LIBATION_FILES) / ".sync-request"))
 STATUS_PATH = os.environ.get("LIBATION_STATUS_FILE", str(Path(LIBATION_FILES) / ".sync-status"))
+# The tail of the last run's LibationCli output, written by sync-loop.sh so the page can show
+# what happened without opening the container log. Treated as untrusted text: escaped, and
+# stripped of terminal control sequences, on the way out.
+LAST_OUTPUT_PATH = os.environ.get("LIBATION_LAST_OUTPUT_FILE", str(Path(LIBATION_FILES) / ".sync-last-output"))
+LAST_OUTPUT_MAX = 8192
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # keeps tab and newline
 # action -> (request value, button label, what the loop runs)
 ACTIONS = {
     "scan": ("scan", "Refresh accounts"),
@@ -105,6 +113,26 @@ def read_status() -> dict[str, str] | None:
 
 def request_pending() -> bool:
     return os.path.exists(REQUEST_PATH)
+
+
+def last_output() -> str:
+    """Tail of the last run's LibationCli output, cleaned for display ('' if none yet)."""
+    try:
+        with open(LAST_OUTPUT_PATH, "rb") as stream:
+            raw = stream.read(LAST_OUTPUT_MAX)
+    except OSError:
+        return ""
+    text = _ANSI_RE.sub("", raw.decode("utf-8", "replace"))
+    return _CONTROL_RE.sub("", text).strip()
+
+
+def output_panel() -> str:
+    text = last_output()
+    if not text:
+        return ""
+    return ('<details><summary>Output from the last run</summary>'
+            '<pre class=output tabindex="0" role="region" aria-label="Output from the last run">'
+            f'{html.escape(text)}</pre></details>')
 
 
 def request_sync(action: str, asin: str = "") -> str | None:
@@ -153,18 +181,18 @@ def refused_titles() -> list[dict]:
     if not os.path.exists(db):
         return []
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-        rows = con.execute(
-            "SELECT f.AudibleProductId, COALESCE(b.Title, ''), f.Account, f.Kind, "
-            "       f.ConsecutiveFailures, f.LastFailedAtUtcTicks, f.RetryAfterUtcTicks, "
-            "       COALESCE(f.Reason, '') "
-            "FROM DownloadAttemptFailures f "
-            "LEFT JOIN Books b ON b.AudibleProductId = f.AudibleProductId "
-            "WHERE f.RetryAfterUtcTicks > ? "
-            "ORDER BY f.RetryAfterUtcTicks, b.Title",
-            (_utc_ticks_now(),),
-        ).fetchall()
-        con.close()
+        # closing(): the connection is released even when the query raises (old schema, locked db).
+        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)) as con:
+            rows = con.execute(
+                "SELECT f.AudibleProductId, COALESCE(b.Title, ''), f.Account, f.Kind, "
+                "       f.ConsecutiveFailures, f.LastFailedAtUtcTicks, f.RetryAfterUtcTicks, "
+                "       COALESCE(f.Reason, '') "
+                "FROM DownloadAttemptFailures f "
+                "LEFT JOIN Books b ON b.AudibleProductId = f.AudibleProductId "
+                "WHERE f.RetryAfterUtcTicks > ? "
+                "ORDER BY f.RetryAfterUtcTicks, b.Title",
+                (_utc_ticks_now(),),
+            ).fetchall()
     except Exception:  # noqa: BLE001 - the page must render regardless
         return []
     return [{"asin": str(a), "title": str(t), "account": str(acc), "kind": int(k),
@@ -183,6 +211,19 @@ def _ticks_to_local(ticks: int) -> str:
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(seconds))
     except (OverflowError, OSError, ValueError):
         return "unknown"
+
+
+def _in_words(ticks: int) -> str:
+    """'in 5 hours' style wait until a .NET tick time; coarse on purpose."""
+    wait = (ticks - _utc_ticks_now()) / 10_000_000
+    if wait <= 0:
+        return "due now"
+    if wait < 3600:
+        return "in under an hour"
+    hours = round(wait / 3600)
+    if hours < 48:
+        return f"in {hours} hour{'s' if hours != 1 else ''}"
+    return f"in {round(hours / 24)} days"
 
 
 def refused_panel() -> str:
@@ -214,7 +255,8 @@ def refused_panel() -> str:
             f'<br><span class=muted>{html.escape(item["asin"])}</span></th>'
             f'<td>{html.escape(why)}</td><td>{item["tries"]}</td>'
             f'<td>{html.escape(_ticks_to_local(item["failed"]))}</td>'
-            f'<td>{html.escape(_ticks_to_local(item["retry"]))}</td>'
+            f'<td>{html.escape(_ticks_to_local(item["retry"]))}'
+            f'<br><span class=muted>{html.escape(_in_words(item["retry"]))}</span></td>'
             '<td><form method="post" action="/retry" class=inline>'
             f'<input type="hidden" name="csrf" value="{REAUTH_CSRF}">'
             f'<input type="hidden" name="asin" value="{html.escape(item["asin"])}">'
@@ -251,8 +293,9 @@ def actions_panel() -> str:
         verdict = "finished" if ok else "reported a problem"
         out.append(f'<p class={"ok" if ok else "err"} role="status">'
                    f'<strong>{html.escape(MODE_LABEL.get(status["mode"], status["mode"]))}</strong> '
-                   f'{verdict} at {html.escape(status["time"])}. '
-                   'Details are in the libation-sync container log.</p>')
+                   f'{verdict} at {html.escape(status["time"])}.</p>')
+        out.append(output_panel() or '<p class=muted>No output captured yet; the full log is '
+                   'in the libation-sync container log.</p>')
     else:
         out.append('<p class=muted>No sync status yet - the sync service writes it after it '
                    'starts.</p>')
@@ -465,16 +508,15 @@ def book_counts() -> dict[str, dict[str, int]]:
         return {}
     try:
         # Read-only URI + short timeout: never block the page on Libation's writes.
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-        rows = con.execute(
-            "SELECT lb.Account, "
-            "       COUNT(*), "
-            "       SUM(CASE WHEN u.BookStatus = 1 THEN 1 ELSE 0 END) "
-            "FROM LibraryBooks lb "
-            "JOIN UserDefinedItem u ON u.BookId = lb.BookId "
-            "GROUP BY lb.Account"
-        ).fetchall()
-        con.close()
+        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)) as con:
+            rows = con.execute(
+                "SELECT lb.Account, "
+                "       COUNT(*), "
+                "       SUM(CASE WHEN u.BookStatus = 1 THEN 1 ELSE 0 END) "
+                "FROM LibraryBooks lb "
+                "JOIN UserDefinedItem u ON u.BookId = lb.BookId "
+                "GROUP BY lb.Account"
+            ).fetchall()
     except Exception:  # noqa: BLE001 - the page must render regardless
         return {}
     out: dict[str, dict[str, int]] = {}
@@ -610,35 +652,46 @@ PAGE = """<!doctype html>
 <meta name="robots" content="noindex,nofollow">
 <title>Libation - Audible account sign-in</title>
 <style>
- body{{font-family:system-ui,sans-serif;max-width:64rem;margin:2rem auto;padding:0 1rem;line-height:1.5}}
+ /* Colours are AAA (7:1) on every background they sit on, in both themes. Backgrounds are set
+    explicitly (not inherited from the browser) so contrast tools can resolve them. */
+ body{{font-family:system-ui,sans-serif;max-width:64rem;margin:2rem auto;padding:0 1rem;line-height:1.5;
+      background:#fff;color:#1b1b1b}}
+ a:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible,
+ summary:focus-visible,[tabindex]:focus-visible{{outline:3px solid #1642a8;outline-offset:2px}}
  h1{{font-size:1.4rem}} label{{display:block;margin:.75rem 0 .25rem;font-weight:600}}
  /* Border contrast: #767676 clears 3:1 on white / #8b8f96 clears 3:1 on the dark
     input background (WCAG 1.4.11 Non-text Contrast). */
  input,textarea{{box-sizing:border-box;width:100%;padding:.5rem;font:inherit;border:1px solid #767676;border-radius:6px}}
  button{{min-height:44px;margin-top:1rem;padding:.6rem 1.1rem;font:inherit;border:0;border-radius:6px;
-        background:#2d6cdf;color:#fff;cursor:pointer}}
- pre{{background:#f4f4f4;padding:.75rem;border-radius:6px;overflow-x:auto;white-space:pre-wrap}}
+        background:#1a4fb8;color:#fff;cursor:pointer}}
+ pre{{background:#f4f4f4;color:#1b1b1b;padding:.75rem;border-radius:6px;overflow:auto;white-space:pre-wrap}}
+ pre.output{{max-height:20rem;font-size:.85rem}}
+ summary{{cursor:pointer;padding:.7rem 0;font-weight:600}}
  table{{width:100%;border-collapse:collapse;margin-top:.5rem;font-size:.95rem}}
  caption{{text-align:left;font-weight:600;padding:.25rem 0}}
- th,td{{text-align:left;padding:.45rem .6rem;border-bottom:1px solid #e0e0e0}}
+ th,td{{text-align:left;padding:.45rem .6rem;border-bottom:1px solid #e0e0e0;background:#fff}}
  th{{font-weight:600;background:#f4f4f4}}
- td.yes{{color:#137333;font-weight:600}} td.no{{color:#b3261e;font-weight:600}}
- .wrap{{overflow-x:auto}} form.inline{{display:inline-block;margin-right:.75rem}}
+ td.yes{{color:#0b5a26;font-weight:600}} td.no{{color:#9c1f18;font-weight:600}}
+ .wrap{{overflow-x:auto;background:#fff}} form.inline{{display:inline-block;margin-right:.75rem}}
  button:disabled{{opacity:.6;cursor:not-allowed}}
  .step{{border:1px solid #ddd;border-radius:8px;padding:1rem;margin:1rem 0}}
- a{{color:#1a56db}}
- .ok{{color:#137333}} .err{{color:#b3261e}}
- /* Muted helper text: #595959 is 7:1 on white (AAA); themed for dark. */
- .muted{{color:#595959;font-size:.9rem}}
+ a{{color:#1642a8}}
+ .ok{{color:#0b5a26}} .err{{color:#9c1f18}}
+ /* Muted helper text: #4a4a4a is 7:1 or better on white and on the #f4f4f4 header cells. */
+ .muted{{color:#4a4a4a;font-size:.9rem}}
  a.big{{display:inline-block;margin:.5rem 0;font-size:1.05rem;word-break:break-all}}
  @media (prefers-color-scheme:dark){{
-   body{{background:#16181c;color:#e6e6e6}} pre{{background:#23262b}}
+   body{{background:#16181c;color:#e6e6e6}} pre{{background:#23262b;color:#e6e6e6}}
    input,textarea{{background:#23262b;color:#e6e6e6;border-color:#8b8f96}}
    .step{{border-color:#39383d}}
-   th{{background:#23262b}} th,td{{border-bottom-color:#39383d}}
-   td.yes{{color:#6dd58c}} td.no{{color:#f28b82}}
-   a{{color:#8ab4f8}} .ok{{color:#6dd58c}} .err{{color:#f28b82}}
-   .muted{{color:#a9adb3}}
+   button{{background:#8ab4f8;color:#0b1220}}
+   a:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible,
+   summary:focus-visible,[tabindex]:focus-visible{{outline-color:#8ab4f8}}
+   .wrap{{background:#16181c}}
+   th,td{{background:#16181c}} th{{background:#23262b}} th,td{{border-bottom-color:#39383d}}
+   td.yes{{color:#6dd58c}} td.no{{color:#f5a39b}}
+   a{{color:#9dbff9}} .ok{{color:#6dd58c}} .err{{color:#f5a39b}}
+   .muted{{color:#b9bdc4}}
  }}
 </style>
 </head>

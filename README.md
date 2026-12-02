@@ -112,7 +112,12 @@ unattended liberation on a server, with a post-cycle hook for downstream integra
 
 - **Sync loop** (`headless/sync-loop.sh`): each cycle re-stages config, scans every configured Audible
   account, liberates new books, then runs `/hooks/post-sync.sh` if one is mounted. `SYNC_INTERVAL` sets the
-  sleep between cycles (`-1` = run once and exit).
+  sleep between cycles (`-1` = run once and exit). The tail of each cycle's LibationCli output is kept in
+  `/config/.sync-last-output`, which the login helper shows as **Output from the last run**.
+- **Pacing** (optional): set `LIBERATE_LIMIT_BOOKS` (1-9999) to download at most that many new books per
+  run, using LibationCli's own `--limit-books`; the rest wait for the next run. Useful for a large backlog,
+  because bulk downloads can make Audible deny licences for a day or two. Unset (the default) means no cap;
+  an invalid value is ignored with a warning. It is not applied to a single-title **Retry now**.
 - **Post-sync hook**: bind-mount your own `/hooks/post-sync.sh` to trigger downstream work (e.g. an
   Audiobookshelf scan) without rebuilding the image.
 - **Adding accounts** — either the CLI (`docker exec -it <container> LibationCli login-external`) or the
