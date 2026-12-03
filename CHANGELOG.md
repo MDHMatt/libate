@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `sync-loop.sh`: optional **daily download limit**. `LIBERATE_DAILY_LIMIT` (`PlusOnly` or `AllBooks`), `LIBERATE_DAILY_QUANTITY` (1-999999) and `LIBERATE_DAILY_UNIT` (`Books`, `MB` or `GB`) turn on Libation's own rolling-24-hour limit for bulk liberate runs, passed as `-o` overrides so `Settings.json` is never edited (the CLI uses in-memory settings; confirmed in upstream v14.2.5 source). Off by default, not applied to a single-title Retry now, invalid or incomplete values are ignored with a warning, and the active limit is noted in "Output from the last run". Documented in the README and `AGENTS.md`; seven new tests.
 - `checks.yml`: an **`a11y` job** that serves the real login page with fixture data and runs axe-core (4.14.1) over it at desktop and phone width, light and dark, including the AAA 7:1 contrast rule and a no-horizontal-scroll check. Any violation fails the build.
 - `checks.yml`: the unit tests now run as a **Python matrix** (3.11, 3.12, 3.14): the lowest version still in security support (3.10 reached EOL 2026-10-01), the version the headless image actually ships (Ubuntu 24.04's `python3`), and the newest.
 

@@ -27,7 +27,12 @@ users.
   integrations — AudioBookRequest reconcile, Audiobookshelf scan — live in the hook, OUTSIDE the image, so
   the deploying stack evolves them via GitOps without an image rebuild). `SYNC_INTERVAL` controls the sleep
   (`-1` = single cycle then exit). `LIBERATE_LIMIT_BOOKS` (optional, 1-9999, validated in bash) adds
-  LibationCli's `--limit-books N` to bulk liberate runs (not to a single-title retry). Each cycle's
+  LibationCli's `--limit-books N` to bulk liberate runs (not to a single-title retry).
+  `LIBERATE_DAILY_LIMIT` (`PlusOnly`|`AllBooks`) + `LIBERATE_DAILY_QUANTITY` (1-999999) +
+  `LIBERATE_DAILY_UNIT` (`Books`|`MB`|`GB`) apply Libation's rolling-24-hour limit to the same bulk runs as
+  `-o DailyDownloadLimit…=` overrides; the CLI runs with ephemeral settings (checked in upstream v14.2.5
+  source), so `Settings.json` is never written. Every value is matched against a fixed list or pattern in
+  bash before it reaches the command line; invalid or incomplete = ignored with a warning. Each cycle's
   output tail is published atomically to `/config/.sync-last-output` (via `run_logged`, which keeps the
   CLI's own exit status past `tee`); the page reads it as untrusted text (escaped, ANSI/control
   characters stripped, 8 KiB cap).
