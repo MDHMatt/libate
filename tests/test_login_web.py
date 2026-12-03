@@ -417,6 +417,54 @@ class SyncLoopTest(unittest.TestCase):
                 calls = self.run_loop([], {"LIBERATE_LIMIT_BOOKS": value})
                 self.assertFalse([c for c in calls if "limit" in c or "pwned" in c], calls)
 
+    DAILY = {"LIBERATE_DAILY_LIMIT": "PlusOnly", "LIBERATE_DAILY_QUANTITY": "50"}
+    DAILY_ARGS = ("-o DailyDownloadLimit=PlusOnly -o DailyDownloadLimitQuantity=50 "
+                  "-o DailyDownloadLimitUnit=Books")
+
+    def test_daily_limit_is_passed_as_overrides_to_bulk_runs(self) -> None:
+        calls = self.run_loop(["force"], dict(self.DAILY))
+        self.assertIn(f"liberate {self.DAILY_ARGS}", calls)  # the initial full cycle
+        self.assertIn(f"liberate --force {self.DAILY_ARGS}", calls)
+        note = self.wait_for_text(".sync-last-output", "Daily limit")
+        self.assertIn("PlusOnly 50 Books in any 24 hours", note)
+
+    def test_daily_limit_accepts_all_books_and_size_units(self) -> None:
+        env = {"LIBERATE_DAILY_LIMIT": "AllBooks", "LIBERATE_DAILY_QUANTITY": "2", "LIBERATE_DAILY_UNIT": "GB"}
+        calls = self.run_loop([], env)
+        self.assertIn("liberate -o DailyDownloadLimit=AllBooks -o DailyDownloadLimitQuantity=2 "
+                      "-o DailyDownloadLimitUnit=GB", calls)
+
+    def test_daily_limit_combines_with_the_per_run_cap_and_shows_both_notes(self) -> None:
+        calls = self.run_loop([], {**self.DAILY, "LIBERATE_LIMIT_BOOKS": "7"})
+        self.assertIn(f"liberate --limit-books 7 {self.DAILY_ARGS}", calls)
+        text = self.wait_for_text(".sync-last-output", "Daily limit")
+        self.assertIn("Pacing: at most 7", text)
+
+    def test_daily_limit_is_not_added_to_a_single_title_retry(self) -> None:
+        calls = self.run_loop(["retry:B000AAAAA1"], dict(self.DAILY))
+        self.assertIn("liberate B000AAAAA1", calls)  # exactly, with nothing added
+
+    def test_no_limit_or_unset_adds_nothing(self) -> None:
+        for env in ({}, {"LIBERATE_DAILY_LIMIT": "NoLimit", "LIBERATE_DAILY_QUANTITY": "5"}):
+            with self.subTest(env=env):
+                calls = self.run_loop([], env)
+                self.assertFalse([c for c in calls if "-o " in c or "Daily" in c], calls)
+
+    def test_an_invalid_daily_limit_is_ignored_and_never_reaches_the_cli(self) -> None:
+        bad = [
+            {"LIBERATE_DAILY_LIMIT": "Everything", "LIBERATE_DAILY_QUANTITY": "5"},
+            {"LIBERATE_DAILY_LIMIT": "PlusOnly;pwned", "LIBERATE_DAILY_QUANTITY": "5"},
+            {"LIBERATE_DAILY_LIMIT": "PlusOnly"},  # quantity missing
+            {"LIBERATE_DAILY_LIMIT": "PlusOnly", "LIBERATE_DAILY_QUANTITY": "0"},
+            {"LIBERATE_DAILY_LIMIT": "PlusOnly", "LIBERATE_DAILY_QUANTITY": "5 -o X=1"},
+            {"LIBERATE_DAILY_LIMIT": "PlusOnly", "LIBERATE_DAILY_QUANTITY": "1000000"},
+            {"LIBERATE_DAILY_LIMIT": "PlusOnly", "LIBERATE_DAILY_QUANTITY": "5", "LIBERATE_DAILY_UNIT": "TB"},
+        ]
+        for env in bad:
+            with self.subTest(env=env):
+                calls = self.run_loop([], env)
+                self.assertFalse([c for c in calls if "-o " in c or "Daily" in c or "pwned" in c], calls)
+
 
 if __name__ == "__main__":
     unittest.main()

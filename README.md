@@ -118,6 +118,16 @@ unattended liberation on a server, with a post-cycle hook for downstream integra
   run, using LibationCli's own `--limit-books`; the rest wait for the next run. Useful for a large backlog,
   because bulk downloads can make Audible deny licences for a day or two. Unset (the default) means no cap;
   an invalid value is ignored with a warning. It is not applied to a single-title **Retry now**.
+- **Daily download limit** (optional): Libation's own rolling-24-hour limit, which paces you under
+  Audible's throttling and stops a long run filling the disk. Set `LIBERATE_DAILY_LIMIT` to `PlusOnly`
+  (Audible Plus titles only, the usual choice) or `AllBooks`, with `LIBERATE_DAILY_QUANTITY` (1-999999) and
+  optionally `LIBERATE_DAILY_UNIT` (`Books` (default), `MB` or `GB`). For example `PlusOnly`, `50`, `Books`.
+  The capacity returns 24 hours after each download, not at midnight, and titles over the limit are skipped
+  and picked up by a later run. It is passed to each bulk run as a command-line override, so your
+  `Settings.json` is never edited, and it is not applied to a single-title **Retry now**. Unset or
+  `NoLimit` (the default) means no limit; an invalid or incomplete setting is ignored with a warning. It
+  combines with `LIBERATE_LIMIT_BOOKS`; both notes show in **Output from the last run**. See
+  [Libation's documentation](https://github.com/rmcrackan/Libation/blob/master/docs/features/daily-download-limit.md).
 - **Post-sync hook**: bind-mount your own `/hooks/post-sync.sh` to trigger downstream work (e.g. an
   Audiobookshelf scan) without rebuilding the image.
 - **Adding accounts** — either the CLI (`docker exec -it <container> LibationCli login-external`) or the

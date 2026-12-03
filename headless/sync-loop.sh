@@ -24,6 +24,12 @@
 # LIBERATE_LIMIT_BOOKS (optional, 1-9999): pace Audible by downloading at most this many new
 # books per liberate run (LibationCli's own `--limit-books`; the rest wait for the next run).
 # Unset or invalid = no cap, exactly as before. Not applied to a single-title retry.
+#
+# LIBERATE_DAILY_LIMIT (optional): PlusOnly | AllBooks (NoLimit or unset = off), with
+# LIBERATE_DAILY_QUANTITY (1-999999) and LIBERATE_DAILY_UNIT (Books | MB | GB, default Books).
+# Libation's rolling 24-hour download limit, applied to bulk liberate runs as `-o` overrides
+# (Settings.json is never edited). Invalid or incomplete = ignored with a warning. Not applied
+# to a single-title retry.
 set -u
 
 INTERVAL="${SYNC_INTERVAL:-6h}"
@@ -38,6 +44,29 @@ if [ -n "${LIBERATE_LIMIT_BOOKS:-}" ]; then
     LIMIT_BOOKS="${LIBERATE_LIMIT_BOOKS}"
   else
     echo "[libation-sync] WARN: ignoring invalid LIBERATE_LIMIT_BOOKS (want a whole number 1-9999)"
+  fi
+fi
+
+# Optional daily download limit (Libation's own rolling-24-hour setting, documented at
+# https://github.com/rmcrackan/Libation/blob/master/docs/features/daily-download-limit.md).
+# Applied per command with the CLI's `-o Key=Value` override, so the persistent Settings.json
+# is never edited. Every value is checked against a fixed list or pattern before it can reach
+# the command line; anything invalid disables the limit and says why (fail open = today's behaviour).
+DAILY_ARGS=()
+DAILY_NOTE=
+if [ -n "${LIBERATE_DAILY_LIMIT:-}" ] && [ "${LIBERATE_DAILY_LIMIT}" != "NoLimit" ]; then
+  DAILY_UNIT="${LIBERATE_DAILY_UNIT:-Books}"
+  if [ "${LIBERATE_DAILY_LIMIT}" != "PlusOnly" ] && [ "${LIBERATE_DAILY_LIMIT}" != "AllBooks" ]; then
+    echo "[libation-sync] WARN: ignoring LIBERATE_DAILY_LIMIT (want NoLimit, PlusOnly or AllBooks)"
+  elif ! [[ "${LIBERATE_DAILY_QUANTITY:-}" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    echo "[libation-sync] WARN: ignoring LIBERATE_DAILY_LIMIT (LIBERATE_DAILY_QUANTITY must be a whole number 1-999999)"
+  elif [ "${DAILY_UNIT}" != "Books" ] && [ "${DAILY_UNIT}" != "MB" ] && [ "${DAILY_UNIT}" != "GB" ]; then
+    echo "[libation-sync] WARN: ignoring LIBERATE_DAILY_LIMIT (LIBERATE_DAILY_UNIT must be Books, MB or GB)"
+  else
+    DAILY_ARGS=(-o "DailyDownloadLimit=${LIBERATE_DAILY_LIMIT}"
+                -o "DailyDownloadLimitQuantity=${LIBERATE_DAILY_QUANTITY}"
+                -o "DailyDownloadLimitUnit=${DAILY_UNIT}")
+    DAILY_NOTE="Daily limit: ${LIBERATE_DAILY_LIMIT} ${LIBERATE_DAILY_QUANTITY} ${DAILY_UNIT} in any 24 hours (LIBERATE_DAILY_LIMIT); Libation skips titles over it and they wait for a later run."
   fi
 fi
 
@@ -110,6 +139,11 @@ while :; do
     if [ -n "${LIMIT_BOOKS}" ] && [ "${MODE}" != "retry" ]; then
       LIBERATE_ARGS+=(--limit-books "${LIMIT_BOOKS}")
       PACING_NOTE="Pacing: at most ${LIMIT_BOOKS} new books per run (LIBERATE_LIMIT_BOOKS); the rest wait for the next run."
+    fi
+    # Optional daily limit for bulk runs; a hand-picked single-title retry is never held back by it.
+    if [ "${#DAILY_ARGS[@]}" -gt 0 ] && [ "${MODE}" != "retry" ]; then
+      LIBERATE_ARGS+=("${DAILY_ARGS[@]}")
+      PACING_NOTE="${PACING_NOTE:+${PACING_NOTE}$'\n'}${DAILY_NOTE}"
     fi
     run_logged LibationCli liberate "${LIBERATE_ARGS[@]}" || { echo "[libation-sync] WARN: liberate failed (rc=$?)"; RESULT=failed; }
 
