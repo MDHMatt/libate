@@ -13,6 +13,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-05
+
 ### Added
 - `sync-loop.sh`: optional **daily download limit**. `LIBERATE_DAILY_LIMIT` (`PlusOnly` or `AllBooks`), `LIBERATE_DAILY_QUANTITY` (1-999999) and `LIBERATE_DAILY_UNIT` (`Books`, `MB` or `GB`) turn on Libation's own rolling-24-hour limit for bulk liberate runs, passed as `-o` overrides so `Settings.json` is never edited (the CLI uses in-memory settings; confirmed in upstream v14.2.5 source). Off by default, not applied to a single-title Retry now, invalid or incomplete values are ignored with a warning, and the active limit is noted in "Output from the last run". Documented in the README and `AGENTS.md`; seven new tests.
 - `checks.yml`: an **`a11y` job** that serves the real login page with fixture data and runs axe-core (4.14.1) over it at desktop and phone width, light and dark, including the AAA 7:1 contrast rule and a no-horizontal-scroll check. Any violation fails the build.
@@ -179,7 +181,8 @@ tagged releases, a static-analysis CI gate, an accessible (WCAG 2.2 AA) web logi
 - Docs: `CLAUDE.md` / `README` corrected — they claimed Libation 13.1.1 (actual 13.7.5) and described only
   the GUI container.
 
-[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/MDHMatt/libate/compare/v1.10.0...HEAD
+[1.10.0]: https://github.com/MDHMatt/libate/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/MDHMatt/libate/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/MDHMatt/libate/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/MDHMatt/libate/compare/v1.7.0...v1.7.1
